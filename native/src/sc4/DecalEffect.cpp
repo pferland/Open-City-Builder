@@ -160,7 +160,7 @@ void cSC4DecalEffect::SetTransforms(const cS3DTransform& local, const cS3DTransf
     z_ = combined.translation[2];
     size_ = combined.scale * randomSize_;
     angle_ = std::atan2(-combined.rotation[2][0], combined.rotation[0][0]) * 0.15915494f;   // nS3D::TurnsFromTransform
-    if (Flag(description_, 6) && handle_ != 0xffffffffu) {
+    if (handle_ != 0xffffffffu) {
         cDecalInfo info;
         overlays_->DecalInfo(handle_, &info);
         info.x = x_;

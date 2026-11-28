@@ -6,6 +6,7 @@
 
 #include "app/NativeAudio.h"
 #include "app/NativeDemolition.h"
+#include "app/NativeEffects.h"
 #include "app/NativeZoneOverlay.h"
 #include "app/NativeZoneDeveloperHost.h"
 #include "gz/cGZPersistResourceKey.h"
@@ -16,6 +17,7 @@
 #include "sc4/SLString.h"
 #include "sc4/View3DWin.h"
 #include "sc4/ViewInputControlZone.h"
+#include "sc4/VisualEffect.h"
 #include "sc4/ZoneDeveloper.h"
 #include "sc4/cSC4City.h"
 #include "sc4/cSC4ZoneManager.h"
@@ -85,6 +87,59 @@ TerrainViewAdapter g_terrainView;
 struct Tick { cIGZMessageTarget2* target; std::uint32_t interval; };
 std::vector<Tick> g_ticks;
 
+// Adapter for the "local_tile_outline" cursor effect.
+class ZoneTileOutlineEffect final : public sc4::IZoneToolEffect {
+public:
+    explicit ZoneTileOutlineEffect(sc4::cSC4VisualEffect* effect) : effect_(effect) {}
+    ~ZoneTileOutlineEffect() {
+        if (effect_) {
+            if (effect_->IsStarted()) effect_->Stop(0);
+            effect_->Release();
+        }
+    }
+
+    bool QueryInterface(std::uint32_t, void**) override { return false; }
+    std::uint32_t AddRef() override { return ++refs_; }
+    std::uint32_t Release() override {
+        if (--refs_ == 0) {
+            delete this;
+            return 0;
+        }
+        return refs_;
+    }
+
+    void Start(int transition) override {
+        if (effect_ && !effect_->IsStarted()) effect_->Start(transition);
+    }
+    void Stop(int transition) override {
+        if (effect_ && effect_->IsStarted()) effect_->Stop(transition);
+    }
+    bool IsStarted() override { return effect_ ? effect_->IsStarted() : false; }
+
+    void SetCell(float cellX, float cellZ) override {
+        if (!effect_) return;
+        constexpr float cellSize = 16.0f;
+        const float worldX = cellX * cellSize + cellSize * 0.5f;
+        const float worldZ = cellZ * cellSize + cellSize * 0.5f;
+        float worldY = 0.0f;
+        if (sc4::cSTETerrain* t = Terrain()) {
+            worldY = t->GetAltitude(worldX, worldZ);
+        }
+        cS3DTransform transform;
+        transform.scale = cellSize;
+        transform.flags = static_cast<std::uint8_t>(transform.scale != 1.0f ? 3 : 1);
+        transform.translation[0] = worldX;
+        transform.translation[1] = worldY;
+        transform.translation[2] = worldZ;
+        transform.changeCounter += 2;
+        effect_->SetEffectTransform(transform);
+    }
+
+private:
+    sc4::cSC4VisualEffect* effect_ = nullptr;
+    std::uint32_t refs_ = 1;
+};
+
 class ZoneToolHost final : public sc4::IZoneToolHost {
 public:
     sc4::cISC4View3DWin* View() override { return g_view; }
@@ -111,6 +166,11 @@ public:
     void LoadString(std::uint32_t group, std::uint32_t instance, std::string& out) override {
         sc4::cSLString text(cGZPersistResourceKey{0x2026960b, group, instance}, true);
         out = text.ToChar() ? text.ToChar() : "";
+    }
+    sc4::IZoneToolEffect* CreateTileOutlineEffect() override {
+        sc4::cSC4VisualEffect* effect = CreateNamedEffect("local_tile_outline");
+        std::fprintf(stderr, "ZoneToolHost::CreateTileOutlineEffect() -> %p\n", (void*)effect);
+        return effect ? new ZoneTileOutlineEffect(effect) : nullptr;
     }
 
     static bool CellHasNetwork(int x, int z) {

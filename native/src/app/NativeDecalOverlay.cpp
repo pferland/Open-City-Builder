@@ -178,6 +178,10 @@ public:
                 if (!begun) {
                     context.ResetModelViewTransform();
                     context.SetDepthOffset(2);
+                    context.SetSelfLitShade(cS3DVector3{1.0f, 1.0f, 1.0f});
+                    context.ResetTransparency();
+                    context.ClearTexTransform(0);
+                    context.ClearTexTransform(1);
                     begun = true;
                 }
                 context.SetRenderState(manager->RenderStates()[overlay.drawMode < 5 ? overlay.drawMode : 0]);
@@ -192,6 +196,7 @@ public:
         }
         if (!begun) return;
         context.SetDepthOffset(0);
+        context.ResetShade();
         context.SetDefaultRenderState();
         static int reported = 0;
         if (Debug() && (reported++ < 5 || reported % 300 == 0)) std::fprintf(stderr, "decals: %d overlays drawn\n", drawn);
