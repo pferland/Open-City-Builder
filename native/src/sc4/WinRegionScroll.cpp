@@ -85,8 +85,9 @@ bool cSC4WinRegionScroll::GZOnMouseUpR(int, int, std::uint32_t) {
     if (cIGZWin* marker = GetChildWindowFromID(kRegionScrollArrowWindowId)) ChildDelete(marker);
     mouseScrolling_ = false;
     mouseVector_[0] = mouseVector_[1] = 0.0f;
-    mgr_->GZReleaseCapture(this);
+    cursorId_ = kRegionScrollCenterCursor;
     SetFlag(0x200000, true);
+    mgr_->GZReleaseCapture(this);
     return true;
 }
 
@@ -100,6 +101,7 @@ void cSC4WinRegionScroll::SetCursorByID(std::uint32_t id) {
 }
 
 bool cSC4WinRegionScroll::GZOnMouseMove(int x, int y, std::uint32_t) {
+    if (!mouseScrolling_) return false;
     const float dx = static_cast<float>(x - mouseX_);
     const float dy = static_cast<float>(y - mouseY_);
     const float dist2 = dy * dy + dx * dx;

@@ -95,6 +95,8 @@ int main() {
     w->GZOnMouseUpR(0, 0, 0);
     CHECK(m.capture == nullptr && w->MouseVectorX() == 0 && w->GetFlag(0x200000));
     CHECK(w->GetChildWindowFromID(kRegionScrollArrowWindowId) == nullptr);
+    CHECK(!w->GZOnMouseMove(180, 80, 0));
+    CHECK(w->MouseVectorX() == 0 && w->MouseVectorY() == 0);
     // next paint: velocity coasts -> still sends (with the old velocity), stop message comes once it reaches zero
     m.posted.clear();
     g_ticks = 1600;   // 0.1 s: velocity falls by 0.1 * 5 * v = half of v
