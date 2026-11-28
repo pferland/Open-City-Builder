@@ -130,7 +130,7 @@ void AdviceMessageBox(const char* caption, const char* text) { std::printf("advi
 // ---- the advice API (lua-game-extensions.md 2: every function finds its host through the state, does all Lua access
 // through cISCLua and acts on the system's context advice)
 cISCLua* HostOf(lua_State* L) { return lua5::SCLuaFromState(reinterpret_cast<::lua_State*>(L)); }
-int Trunc(cISCLua* lua, int index) { return static_cast<int>(lua->ToNumber(index)); }
+std::int64_t Trunc(cISCLua* lua, int index) { return static_cast<std::int64_t>(lua->ToNumber(index)); }
 bool HasNumberArg(cISCLua* lua) { return lua->GetTop() > 0 && lua->IsNumber(-1); }
 cISC4Advice* Context() { cSC4AdvisorSystem* s = System(); return s ? s->GetContextAdvice() : nullptr; }
 cISC4AdviceSubject* SubjectArg(cISCLua* lua, cSC4AdvisorSystem* system) {
@@ -531,7 +531,7 @@ int L_tool_button(lua_State* L) {
     cISCLua* lua = HostOf(L);
     if (cSC4AdvisorSystem* system = System()) system->GetContextAdvice();
     if (lua->GetTop() != 1 || lua->Type(-1) != 3) return 0;
-    const int n = Trunc(lua, -1);
+    const std::uint32_t n = static_cast<std::uint32_t>(Trunc(lua, -1));
     if (n == 0) return 0;
     if (cIGZWin* win = ViewWin()) {   // PARTIAL: the original hands it to the window's 0xc6ae7085 proc; DoMessage reaches the same commands
         cGZMessage message{3, 0x287259f6, static_cast<std::uint32_t>(n), 0};

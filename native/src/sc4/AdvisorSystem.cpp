@@ -267,7 +267,16 @@ bool cSC4AdvisorSystem::DoLink(const cIGZString& link) {
     }
     if (!lua_) return false;
     PushContextAdvice(nullptr);
-    const char* chunk = text.ToChar() + (type == 0x1d ? 0x10 : 8);
+    std::size_t offset = (type == 0x1d ? 0x10 : 8);
+    if (type == 0 && text.Strlen() >= 16) {
+        bool allHex = true;
+        const char* str = text.ToChar();
+        for (std::size_t i = 8; i < 16; ++i) {
+            if (!std::isxdigit(static_cast<unsigned char>(str[i]))) { allHex = false; break; }
+        }
+        if (allHex) offset = 16;
+    }
+    const char* chunk = text.ToChar() + offset;
     lua_->DoBuffer(chunk, static_cast<int>(std::strlen(chunk)), chunk);
     PopContextAdvice();
     return true;

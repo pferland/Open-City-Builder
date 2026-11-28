@@ -1,0 +1,25 @@
+1	cSC4PlumbingSimulator::DoIdle: state 7 changed-cell rectangle not sent to the terrain view refresh (city vslot 0x150, vslot 0x110)	src/sc4/PlumbingSimulator.cpp:643
+1	IView3DWinHost::AmbientLightChanged: ambient light level update not wired (UpdateAmbientLightLevel 0x100788bfc)	src/sc4/View3DWin.h:720
+1	IView3DWinHost::ClockChanged: the view's 24-hour clock update is not wired (Update24HourClock 0x100788912)	src/sc4/View3DWin.h:718
+320	cSC4CellTextureModel::Draw: the combine color is not multiplied by the draw context's lighting (+0x68 vslot 0x50)	src/sc4/CellTextureModel.cpp:184
+82	cSC4TrafficNetworkMap: the vehicle / pedestrian managers' IsActive is not asked (a loaded city stands in)	src/app/NativeTrafficNetworkMap.cpp:223
+3	UpdateSimulatorStatistics Safety (advisors.md 7.6): g_school_strike_chance / g_health_strike_chance publish 0 (residential +0x28 / +0x2c not read)	src/app/NativeAdvisorStatistics.cpp:237
+4	UpdateSimulatorStatistics Utility (advisors.md 7.8): g_power_funding_p, the neighbor-deal can buy / sell proposals, power-plant / water-building locals and regional commodity imports / exports are not published	src/app/NativeAdvisorStatistics.cpp:289
+3	UpdateSimulatorStatistics Traffic (advisors.md 7.7): g_road_funding_p / g_masstransit_funding_p, station utilizations, connection congestion and port counts by size and stage are not published	src/app/NativeAdvisorStatistics.cpp:255
+3	UpdateSimulatorStatistics HQ (advisors.md 7.5): the occupant minimum-funding / grade locals and the tract extremes are not published	src/app/NativeAdvisorStatistics.cpp:164
+1	cSC4NetworkManager::Retrofit: old intersection pieces are not rewritten to the new piece ids (kOldIntxPieceToNewIntxPiece)	src/sc4/NetworkManager.cpp:441
+523	cSC4AutomataController effect trigger: the 3D view's active-effect query is not wired (no effect is ever active)	src/app/NativeAutomataControllerHost.cpp:94
+1	cSC4EffectsManager::DoMessage: PostCityInit does not seed the building effect maps (occupant manager iteration -> DoOccupantInserted)	src/sc4/EffectsManager.cpp:1406
+3	cSC4ModelBasedParticlesEffect::SetDescription: the effects model processor (lighting / deforming the mesh) is not ported	src/sc4/ModelBasedParticlesEffect.cpp:172
+2	IView3DWinHost::AddBackgroundImage: the background image is not added to the renderer (0x100787334)	src/sc4/View3DWin.h:727
+1	cSC4CityDetailManager::Init: no host: the city detail preference is not compared and Reduce/IncreaseCityDetail never run	src/sc4/CityDetailManager.cpp:43
+1	ICitySituationManagerHost::MySimActor: the MySim is not handed to the situations	src/app/NativeCitySituations.cpp:193
+1	ICitySituationManagerHost::LotManager: the lot manager is not handed to the situations	src/app/NativeCitySituations.cpp:178
+2	cSC4AdvisorSystem::UpdateResourcesFromDirectory: loose advisor scripts from the plugin folders are not loaded	src/app/NativeAdvisors.cpp:721
+4	IAutomataManagerHost::NetworkManager: the city's network manager is not handed to the automata managers	src/app/NativeAutomataManagerHost.cpp:215
+1	cSC4PropManager: the prop exemplar data updated message (0x896fdc70) is not posted	src/app/NativeProps.cpp:108
+1	cSC4EffectsManager::LoadAllEffects: the plug-in text effect files (main.fx / Effects/config.fx) are not parsed	src/sc4/EffectsManager.cpp:1241
+240	cSC4WinRegionView::RenderTile: the selected-city grid is not drawn	src/sc4/WinRegionView.cpp:586
+1	cSC4WinRegionScreen::Init: the "region_global" effect (cSC4EffectsManager vslot 0x30) is not started	src/sc4/WinRegionScreen.cpp:476
+49	cSC4WinRegionScreen::PutCitiesInView: thumbnail resample by the map-position fraction, mask to alpha and span lists not done	src/sc4/WinRegionScreen.cpp:746
+1	cSC4App::SetupFontSet: the per-language font name filter (RemoveFontByName over the five language tables) is not applied	src/sc4/AppResources.cpp:409
