@@ -21,7 +21,7 @@
 #include "sc4/cSC4City.h"
 
 namespace native {
-cGZFont* HtmlFont(const std::string& faces, std::uint32_t size, bool bold, bool italic);   // linux/game_main_linux.cpp
+cGZFont* HtmlFont(const std::string& faces, std::uint32_t size, bool bold, bool italic, std::uint32_t style = 0);   // linux/game_main_linux.cpp
 
 namespace {
 using namespace sc4;

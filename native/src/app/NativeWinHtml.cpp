@@ -42,8 +42,8 @@
 
 namespace native {
 
-cGZFont* HtmlFont(const std::string& faces, std::uint32_t size, bool bold, bool italic);   // linux/game_main_linux.cpp
-cGZFont* HtmlStyleFont(const std::string& styleName, std::uint32_t size);
+cGZFont* HtmlFont(const std::string& faces, std::uint32_t size, bool bold, bool italic, std::uint32_t style = 0);   // linux/game_main_linux.cpp
+cGZFont* HtmlStyleFont(const std::string& styleName, std::uint32_t size, std::uint32_t style = 0);
 
 namespace {
 
@@ -216,46 +216,49 @@ private:
 constexpr std::uint32_t kHtmlBold = 1, kHtmlItalic = 2;   // cHTMLDocument's style bits (the face's own; 4 / 8 are the font's)
 constexpr int kFontEditableStyles = 0x3c;                 // cGZFont::SetStyle
 
-// One cIGZFont reference per text segment. The cGZFont is shared, so the segment's own style bits are applied before every call.
+// One cIGZFont reference per text segment. Each style has its own cGZFont instance so underline/strike-through
+// glyphs are cached in a separate atlas and never contaminate normal text.
 class HtmlFontFace final : public html::IHtmlFont {
 public:
-    explicit HtmlFontFace(cGZFont* font) : font_(font) {}
+    explicit HtmlFontFace(cGZFont* font, std::string faceName, std::uint32_t size, std::uint32_t style)
+        : font_(font), faceName_(std::move(faceName)), size_(size), style_(style & 0x3c) {}
     void Release() override { delete this; }
     void SetStyle(std::uint32_t style, bool enable) override {
         const std::uint32_t bits = style & std::uint32_t(kFontEditableStyles);
-        style_ = enable ? (style_ | bits) : (style_ & ~bits);
+        const std::uint32_t newStyle = enable ? (style_ | bits) : (style_ & ~bits);
+        if (newStyle != style_) {
+            style_ = newStyle;
+            cGZFont* f = native::HtmlStyleFont(faceName_, size_, style_);
+            if (!f) f = native::HtmlFont(faceName_, size_, false, false, style_);
+            if (f) font_ = f;
+        }
     }
-    int LineHeight() override { Apply(); return font_->GetLineHeight(); }
-    int GlyphHeight(int a, int b) override { Apply(); return font_->CharHeight(reinterpret_cast<const void*>(std::intptr_t(a)), std::uint32_t(b)); }
-    int Ascent() override { Apply(); return font_->GetSizeAboveBaseline(); }
+    int LineHeight() override { return font_->GetLineHeight(); }
+    int GlyphHeight(int a, int b) override { return font_->CharHeight(reinterpret_cast<const void*>(std::intptr_t(a)), std::uint32_t(b)); }
+    int Ascent() override { return font_->GetSizeAboveBaseline(); }
     int CharsThatFit(const char* text, int length, int maxWidth, int a, int b) override {
-        Apply();
         (void)a;   // the segment passes 0: no "fitted width" out-parameter
         return int(font_->CalculateWordsToFitInWidth(text, std::uint32_t(std::max(length, 0)), std::uint32_t(std::max(maxWidth, 0)), nullptr,
                                                      static_cast<cIGZFont::WordWrapMode>(b)));
     }
     int FirstWordLength(const char* text, int length, int maxWidth, int* wordWidth) override {
-        Apply();
         std::uint32_t fitted = 0;
         const int n = int(font_->CalculateCharsToFitInWidth(text, std::uint32_t(std::max(length, 0)), std::uint32_t(std::max(maxWidth, 0)), &fitted));
         if (wordWidth) *wordWidth = int(fitted);
         return n;
     }
-    int StringWidth(const char* text, int length) override { Apply(); return font_->GetStringWidth(text, std::uint32_t(std::max(length, 0))); }
+    int StringWidth(const char* text, int length) override { return font_->GetStringWidth(text, std::uint32_t(std::max(length, 0))); }
     void DrawText(html::IHtmlSurface* surface, int x, int y, const char* text, int length, html::Color color, std::uint32_t flags,
                   const cRZRect* clip) override {
         if (!surface || length <= 0) return;
-        Apply();
         font_->DrawTextLine(static_cast<Canvas*>(static_cast<IWinHtmlCanvas*>(surface))->TextTarget(), x, y, text, std::uint32_t(length),
                             color & 0xffffffu, flags, clip, nullptr);
     }
 
 private:
-    void Apply() {
-        font_->SetStyle(kFontEditableStyles, false);
-        font_->SetStyle(int(style_), true);
-    }
-    cGZFont* font_;   // shared, never released (HtmlFont's cache owns it)
+    cGZFont* font_;   // never released (HtmlFont's cache owns it)
+    std::string faceName_;
+    std::uint32_t size_;
     std::uint32_t style_ = 0;
 };
 
@@ -267,13 +270,11 @@ public:
         // the UI's default family.
         if (face.empty()) face = (kind & 2) ? "Courier New,Arta" : "Arta";
         // A font style's name (the advisor popups' system fonts) brings the style's face and parameters; else a face family.
-        cGZFont* font = native::HtmlStyleFont(face, size);
-        if (!font) font = native::HtmlFont(face, size, (style & kHtmlBold) != 0, (style & kHtmlItalic) != 0);
+        cGZFont* font = native::HtmlStyleFont(face, size, style);
+        if (!font) font = native::HtmlFont(face, size, (style & kHtmlBold) != 0, (style & kHtmlItalic) != 0, style);
         if (HtmlDebug()) std::printf("html: font \"%s\" kind %u size %u style %x -> %s\n", faceName.c_str(), kind, size, style, font ? "ok" : "none");
         if (!font) return nullptr;
-        auto* out = new HtmlFontFace(font);
-        out->SetStyle(style, true);
-        return out;
+        return new HtmlFontFace(font, face, size, style);
     }
 };
 

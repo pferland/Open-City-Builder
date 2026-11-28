@@ -213,8 +213,13 @@ bool cGZFont::Shutdown() {
 // Simple properties
 // ---------------------------------------------------------------------------------------------------------------
 bool cGZFont::SetStyle(int style, bool on) {   // 0x1002bba38: only bits 0x3c can be edited
+    const std::uint32_t oldStyle = style_;
     if (on) style_ |= static_cast<std::uint32_t>(style) & 0x3c;
     else style_ &= ~(static_cast<std::uint32_t>(style) & 0x3c);
+    if ((oldStyle & 0x3c) != (style_ & 0x3c)) {
+        monoCache_.Clear();
+        grayCache_.Clear();
+    }
     return true;
 }
 

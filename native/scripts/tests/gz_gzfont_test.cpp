@@ -410,6 +410,25 @@ int main() {
         CHECK(d->x0 == 7 && d->x1 == 14);   // advance 6 + bearing 1 columns
         f->Release();
     }
+    // SetStyle toggling bits 0x3c clears the glyph atlas to avoid glyph contamination
+    {
+        auto* f = MakeFont(host);
+        f->SetSize(16);
+        f->SetAntialiasing(3);
+        f->SetStyle(4, true);
+        f->Init();
+        auto* d = f->GetCharData('a');
+        CHECK(d != nullptr);
+        CHECK(f->GetAppropriateCachedBitmapData()->glyphs.size() == 1);
+        // Turning off underline clears the cached glyphs
+        f->SetStyle(4, false);
+        CHECK(f->GetAppropriateCachedBitmapData()->glyphs.empty());
+        auto* d_clean = f->GetCharData('a');
+        CHECK(d_clean != nullptr);
+        // Clean non-underlined glyph width is bitmap width (4), not widened by folded bearing/advance
+        CHECK(d_clean->x1 - d_clean->x0 == 4);
+        f->Release();
+    }
 
     // ---- character availability ----
     {
