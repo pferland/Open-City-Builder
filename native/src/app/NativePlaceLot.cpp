@@ -191,7 +191,12 @@ void AddBuildingsToItemList(const std::set<std::uint32_t>& include, const std::s
             auto* item = new cSC4CatalogItem();
             item->AddRef();
             cSLBuffer bitmap(cGZPersistResourceKey{0x856ddbac, 0x6a386d26, icon}, 1, false);
-            if (cIGZBuffer* buffer = bitmap.GetBuffer()) {
+            cIGZBuffer* buffer = bitmap.GetBuffer();
+            if (!buffer && icon != 0x144161ec) {
+                cSLBuffer fallbackBitmap(cGZPersistResourceKey{0x856ddbac, 0x6a386d26, 0x144161ec}, 1, false);
+                buffer = fallbackBitmap.GetBuffer();
+            }
+            if (buffer) {
                 buffer->SetTransparency(window ? window->MakeFillColor(0xff, 0, 0xff) : 0);
                 item->SetIcon(buffer);
             }

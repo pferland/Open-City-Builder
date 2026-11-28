@@ -1231,6 +1231,19 @@ int RunScenario(const std::string& path) {
                 SDL_PushEvent(&b); PumpEvents(); Frame(); Nap();
             }
             for (int i = 0; i < 5; ++i) { PumpEvents(); Frame(); Nap(); }
+        } else if (command == "sdlwheel") {   // sdlwheel X Y DELTA: an SDL mouse wheel event at (X, Y)
+            float x = 0, y = 0;
+            int delta = 0;
+            words >> x >> y >> delta;
+            SDL_Event m{};
+            m.type = SDL_EVENT_MOUSE_MOTION; m.motion.windowID = SDL_GetWindowID(gWindow); m.motion.x = x; m.motion.y = y;
+            SDL_PushEvent(&m); PumpEvents(); Frame(); Nap();
+            SDL_Event e{};
+            e.type = SDL_EVENT_MOUSE_WHEEL; e.wheel.windowID = SDL_GetWindowID(gWindow);
+            e.wheel.mouse_x = x; e.wheel.mouse_y = y;
+            e.wheel.y = static_cast<float>(delta);
+            SDL_PushEvent(&e); PumpEvents(); Frame(); Nap();
+            for (int i = 0; i < 5; ++i) { PumpEvents(); Frame(); Nap(); }
         } else if (command == "sdlhold") {   // sdlhold X Y MS: the left button pressed at a window point, held for MS ms of frames, released
             float x = 0, y = 0;
             int ms = 0;
@@ -1734,6 +1747,16 @@ int RunScenario(const std::string& path) {
             const bool toggled = panel && nsGZWinUtils::SetButtonToggleState(panel, 0x4988bc6au, true);
             if (view) view->DoPanelCommandGUI(0x6a935ca8u);
             std::printf("mysimpanel: %s (toggle %s)\n", view ? "panel 2 command sent" : "no city view", toggled ? "on" : "not found");
+        } else if (command == "btn") {   // btn HEXID: a button click directly into the city view's HandleButtonActivated
+            std::string hex;
+            words >> hex;
+            const std::uint32_t id = std::uint32_t(std::strtoul(hex.c_str(), nullptr, 16));
+            sc4::cSC4View3DWin* view = native::CityView3DWin();
+            if (view) {
+                cGZMessage msg{kGZMsgCommand, 0x287259f6u, id, 0};
+                view->DoMessage(static_cast<cIGZWin*>(static_cast<cGZWin*>(view)), msg);
+                std::printf("btn %08x sent\n", id);
+            }
         } else if (command == "viewcmd") {   // viewcmd HEXID [P0]: the city view's command switch, as its toolbar buttons reach it (P0 = its first flag)
             std::string hex;
             int flag = 0;

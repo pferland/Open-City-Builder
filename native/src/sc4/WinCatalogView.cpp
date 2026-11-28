@@ -1,4 +1,5 @@
 #include "sc4/WinCatalogView.h"
+#include "sc4/WinTertiaryMenuFrame.h"
 
 namespace sc4 {
 
@@ -207,10 +208,10 @@ void cSC4WinCatalogView::SetScrollPosition(int position) {
     }
     if (cIGZWin* parent = GetParentWin()) {
         void* target = nullptr;
-        if (parent->QueryInterface(kCatalogViewScrollTargetIID, &target)) {
-            auto* buttons = static_cast<ICatalogScrollTarget*>(target);
-            buttons->SetScrollButtonsEnabled(clampedHigh > 0, clamped < count_ - visible);
-            buttons->Release();
+        if (parent->QueryInterface(kCatalogViewScrollTargetIID, &target) && target) {
+            auto* frame = static_cast<cISC4WinTertiaryMenuFrame*>(target);
+            frame->EnableScrollArrow(clamped > 0, clamped < count_ - visible);
+            frame->Release();
         }
     }
 }
@@ -322,9 +323,11 @@ bool cSC4WinCatalogView::GZOnMouseUpL(int, int, std::uint32_t) {
 }
 
 bool cSC4WinCatalogView::GZOnMouseWheel(int x, int y, std::uint32_t modifiers, int delta) {
-    // delta * -0x1b4e81b5 >> 32, then >> 5 rounding towards zero: about -delta / 300 rows
-    const int high = static_cast<int>((static_cast<std::int64_t>(delta) * -0x1b4e81b5LL) >> 32);
-    ChangeScrollPos((high >> 5) - (high >> 31));
+    if (delta != 0) {
+        int rows = delta / 120;
+        if (rows == 0) rows = delta > 0 ? 1 : -1;
+        ChangeScrollPos(-rows);
+    }
     return GZOnMouseMove(x, y, modifiers);
 }
 
@@ -353,8 +356,8 @@ bool cSC4WinCatalogView::GZPaint() {
                     drawBuffer_->Blt(static_cast<IWinBuffer*>(icon), source, dest);   // vslot 0xf8; the icon is a buffer
                 drawBuffer_->Unlock(0x8010);
             }
-            y += static_cast<int>(itemHeight_ + itemSpacing_);
         }
+        y += static_cast<int>(itemHeight_ + itemSpacing_);
     }
     return true;
 }

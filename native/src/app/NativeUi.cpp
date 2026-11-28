@@ -54,6 +54,9 @@
 #include "sc4/WinTrendBar.h"
 #include "sc4/WinSmallViews.h"
 #include "rz/cRZString.h"
+#include "sc4/ServiceLocator.h"
+#include "gz/cIGZPersistRecord.h"
+#include "gz/cIGZPersistResourceManager.h"
 
 #include "dbpf/DBPFReader.h"
 
@@ -170,6 +173,18 @@ bool LoadResourceBytes(std::uint32_t type, std::uint32_t group, std::uint32_t in
         }
         const dbpf::Entry* entry = basePackages[i]->Find(type, group, instance);
         if (entry && basePackages[i]->Read(*entry, bytes)) return true;
+    }
+
+    if (cIGZPersistResourceManager* manager = SL::RM()) {
+        cIGZPersistDBRecord* record = nullptr;
+        if (manager->OpenDBRecord(cGZPersistResourceKey{type, group, instance}, &record, false) && record) {
+            const std::uint32_t size = record->GetSize();
+            bytes.resize(size);
+            const bool ok = (size == 0) || record->GetFieldVoid(bytes.data(), size);
+            record->Close();
+            record->Release();
+            if (ok) return true;
+        }
     }
     return false;
 }
