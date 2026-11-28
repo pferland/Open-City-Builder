@@ -478,9 +478,15 @@ void TestSelection() {
     const std::size_t before = rig.host.canvas->invalidated.size();
     view->SelectCity(108, 164);                        // same city: no invalidation
     CHECK(rig.host.canvas->invalidated.size() == before);
-    view->ClearSelection();
+    // Moving mouse off any tile unselects the active city (matches SimCity 4 0x7b5dd0)
+    view->SelectCity(0, 0);
     CHECK(view->GetSelectedCity() == nullptr);
     CHECK(rig.host.canvas->invalidated.size() == before + 1);
+    view->SelectCity(108, 164);
+    CHECK(view->GetSelectedCity() == &city);
+    view->ClearSelection();
+    CHECK(view->GetSelectedCity() == nullptr);
+    CHECK(rig.host.canvas->invalidated.size() == before + 3);
     view->ClearCities();
     image->Release();
 }
@@ -936,6 +942,81 @@ void TestRenderTileAirportAndSeaportIcons() {
     dest->Release();
 }
 
+void TestRenderTileSelectedCityOutline() {
+    Rig rig;
+    cSC4WinRegionView* view = rig.view;
+    view->Init();
+
+    auto* img = new cGZBuffer();
+    img->AddRef();
+    img->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+    img->Fill(0xff008000u, nullptr);  // dark green body
+
+    auto* msk = new cGZBuffer();
+    msk->AddRef();
+    msk->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+    msk->Fill(0x000000ffu, nullptr);  // blue channel = 255 (alpha)
+    // Put outline on pixel (2, 2) in red channel
+    msk->SetPixel(2, 2, 0x00ff00ffu); // red=255, blue=255
+
+    cSC4RegionViewCity city = MakeCity(0, 0, 0.0f, 8.0f, img);
+    city.mask = msk;
+    // Hit span so GetCityAtPoint hits (2, 2)
+    city.hitSpans = {0x00020000u, 0x00020008u};
+    view->AddCity(&city);
+
+    auto* dest = new cGZBuffer();
+    dest->AddRef();
+    dest->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+
+    // 1. Unselected render: pixel (2, 2) should NOT be yellow
+    view->RenderTile(dest, 0, 0);
+    const std::uint32_t unselectedPx = dest->GetPixel(2, 2) & 0x00ffffffu;
+    CHECK(unselectedPx != 0x00ffff00u);
+
+    // 2. Select city: RenderTile should blend yellow outline (RGB 254, 254, 0 / 255, 255, 0)
+    view->SelectCity(2, 2);
+    CHECK(view->GetSelectedCity() == &city);
+    view->RenderTile(dest, 0, 0);
+    const std::uint32_t selectedPx = dest->GetPixel(2, 2) & 0x00ffffffu;
+    CHECK(selectedPx == 0x00fefe00u || selectedPx == 0x00ffff00u);
+
+    // 3. Test with precomputed gridSpans
+    city.gridSpans = {
+        0x00020002u, // start: x=2, y=2
+        0x00020003u, // end: xEnd=3, y=2
+        0xffu        // alpha weight = 255
+    };
+    view->RenderTile(dest, 0, 0);
+    const std::uint32_t spanPx = dest->GetPixel(2, 2) & 0x00ffffffu;
+    CHECK(spanPx == 0x00fefe00u || spanPx == 0x00ffff00u);
+
+    // 4. Clear selection: pixel (2, 2) is no longer yellow
+    view->ClearSelection();
+    CHECK(view->GetSelectedCity() == nullptr);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(2, 2) & 0x00ffffffu) != 0x00ffff00u);
+
+    // 5. Foreground neighbor: outline draws on top of all cities (matching Win 0x7b497d..0x7b4a4f) so borders stay complete
+    view->SelectCity(2, 2);
+    CHECK(view->GetSelectedCity() == &city);
+    auto* fgImg = new cGZBuffer();
+    fgImg->AddRef();
+    fgImg->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+    fgImg->Fill(0xff0000ffu, nullptr);  // solid blue foreground
+    cSC4RegionViewCity fgCity = MakeCity(1, 0, 0.0f, 8.0f, fgImg);
+    view->AddCity(&fgCity);
+    view->RenderTile(dest, 0, 0);
+    const std::uint32_t topPx = dest->GetPixel(2, 2) & 0x00ffffffu;
+    CHECK(((topPx >> 16) & 0xffu) >= 0xfeu && ((topPx >> 8) & 0xffu) >= 0xfeu && (topPx & 0xffu) <= 0x01u);
+
+    view->ClearCities();
+    img->Release();
+    msk->Release();
+    fgImg->Release();
+    dest->Release();
+}
+
 }  // namespace
 
 int main() {
@@ -955,6 +1036,7 @@ int main() {
     TestPointTransparency();
     TestRenderTileTransportationMapMode();
     TestRenderTileAirportAndSeaportIcons();
+    TestRenderTileSelectedCityOutline();
     SetSLBufferHost(nullptr);
     SetLanguageFormatter(nullptr);
     if (failures == 0) std::printf("all tests passed\n");

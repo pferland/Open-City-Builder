@@ -340,11 +340,19 @@ public:
         return true;
     }
     bool Shutdown() override { tiles_.clear(); cols_ = rows_ = 0; dirty_ = false; source_ = nullptr; return true; }
-    void ScrollTo(int, int) override { InvalidateAllTiles(); }
+    void ScrollTo(int x, int y) override {
+        scrollX_ = x;
+        scrollY_ = y;
+        InvalidateAllTiles();
+    }
     void InvalidateRect(const cRZRect& rect) override {
+        const int left = rect.left - scrollX_;
+        const int top = rect.top - scrollY_;
+        const int right = rect.right - scrollX_;
+        const int bottom = rect.bottom - scrollY_;
         for (int r = 0; r < rows_; ++r)
             for (int c = 0; c < cols_; ++c)
-                if (rect.left < (c + 1) * tileW_ && rect.right > c * tileW_ && rect.top < (r + 1) * tileH_ && rect.bottom > r * tileH_) {
+                if (left < (c + 1) * tileW_ && right > c * tileW_ && top < (r + 1) * tileH_ && bottom > r * tileH_) {
                     tiles_[std::size_t(r * cols_ + c)].second = true;
                     dirty_ = true;
                 }
@@ -377,6 +385,7 @@ public:
 private:
     std::uint32_t refs_ = 0;
     int width_ = 0, height_ = 0, tileW_ = 256, tileH_ = 256, cols_ = 0, rows_ = 0;
+    int scrollX_ = 0, scrollY_ = 0;
     sc4::ITiledScrollingCanvasSource* source_ = nullptr;
     std::vector<std::pair<std::unique_ptr<Buffer>, bool>> tiles_;   // buffer, dirty
     bool dirty_ = false;
@@ -452,6 +461,7 @@ public:
         if (city.snapshotSmall) mirror->imageSmall = static_cast<BitmapBuffer*>(city.snapshotSmall)->Pixels();
         if (city.maskSmall) mirror->imageSmallAlt = static_cast<BitmapBuffer*>(city.maskSmall)->Pixels();
         BuildHitSpans(*mirror);
+        BuildGridSpans(*mirror);
         mirrors_.push_back(mirror);
         copies_.push_back(std::make_unique<RegionViewCity>(city));
         view_->AddCity(mirror);
@@ -462,6 +472,8 @@ public:
             if (city->mask) m->mask = static_cast<BitmapBuffer*>(city->mask.get())->Pixels();
             if (city->snapshotSmall) m->imageSmall = static_cast<BitmapBuffer*>(city->snapshotSmall)->Pixels();
             if (city->maskSmall) m->imageSmallAlt = static_cast<BitmapBuffer*>(city->maskSmall)->Pixels();
+            BuildHitSpans(*m);
+            BuildGridSpans(*m);
             view_->UpdateCity(m);
         }
     }
@@ -503,6 +515,47 @@ private:
                 }
             }
         }
+    }
+    // The grid runs of SC4CreateSpanList (threshold 0x10, with alpha bytes): per row, start marker x | y << 16,
+    // end marker (exclusive), followed by one alpha word per pixel of the run. Used for drawing the selected-city outline.
+    static void BuildGridSpans(sc4::cSC4RegionViewCity& city) {
+        city.gridSpans.clear();
+        cIGZBuffer* mask = city.mask;
+        if (!mask) return;
+        const std::uint32_t width = mask->Width(), height = mask->Height();
+        const bool locked = mask->Lock(cIGZBuffer::kLockRead);
+        const auto* mBits = locked ? static_cast<const std::uint8_t*>(mask->GetColorSurfaceBits()) : nullptr;
+        const std::uint32_t mPitch = locked ? mask->GetColorSurfaceStride() : 0;
+        const std::uint32_t bpp = mask->GetBitsPerPixel();
+
+        std::vector<std::uint32_t> runAlphas;
+        for (std::uint32_t row = 0; row < height; ++row) {
+            const auto* mrow = (mBits && bpp == 32) ? reinterpret_cast<const std::uint32_t*>(mBits + static_cast<std::size_t>(row) * mPitch) : nullptr;
+            std::uint32_t start = 0;
+            bool inside = false;
+            for (std::uint32_t col = 0; col <= width; ++col) {
+                std::uint32_t strength = 0;
+                if (col < width) {
+                    const std::uint32_t mv = mrow ? mrow[col] : mask->GetPixel(col, row);
+                    strength = (mv >> 16) & 0xffu;
+                }
+                const bool solid = col < width && (strength >= 0x10);
+                if (solid) {
+                    if (!inside) {
+                        start = col;
+                        inside = true;
+                        runAlphas.clear();
+                    }
+                    runAlphas.push_back(strength);
+                } else if (inside) {
+                    city.gridSpans.push_back(start | (row << 16));
+                    city.gridSpans.push_back(col | (row << 16));
+                    city.gridSpans.insert(city.gridSpans.end(), runAlphas.begin(), runAlphas.end());
+                    inside = false;
+                }
+            }
+        }
+        if (locked) mask->Unlock(cIGZBuffer::kLockRead);
     }
     sc4::cSC4RegionViewCity* MirrorOf(int x, int z) {
         for (sc4::cSC4RegionViewCity* m : mirrors_) if (m->x == x && m->z == z) return m;

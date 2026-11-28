@@ -1167,6 +1167,8 @@ bool cSC4WinRegionScreen::GZOnMouseDownL(int x, int y, std::uint32_t) {   // @ 0
             RestoreSignposts();
             return true;
         }
+    } else {
+        if (view_) view_->SelectCity(x, y);
     }
     RegionViewCity* city = view_ ? view_->GetSelectedCity() : nullptr;
     if (!city) return true;

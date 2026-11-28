@@ -182,7 +182,10 @@ bool cSC4WinRegionView::Shutdown() {   // @ 0x10075b4f0
 void cSC4WinRegionView::SetArea(int l, int t, int r, int b) {   // @ 0x10075b652
     cGZWin::SetArea(l, t, r, b);
     // The original re-initialises the canvas in place (no Shutdown first).
-    if (canvas_) canvas_->Init(GetW(), GetH(), 0x100, 0x100, this);
+    if (canvas_) {
+        canvas_->Init(GetW(), GetH(), 0x100, 0x100, this);
+        if (scrollX_ != 0 || scrollY_ != 0) canvas_->ScrollTo(scrollX_, scrollY_);
+    }
 }
 
 bool cSC4WinRegionView::GZPaint() {   // @ 0x10075bb5e
@@ -338,7 +341,7 @@ const cSC4WinRegionView::PreparedCity& cSC4WinRegionView::Prepare(const cSC4Regi
                     std::uint32_t out = px & 0xff000000u;
                     for (int shift = 0; shift <= 16; shift += 8) {
                         const int pc = int((px >> shift) & 0xff), gc = int((c >> shift) & 0xff);
-                        out |= std::uint32_t(pc + ((gc - pc) * int(strength) + 0x80 >> 8)) << shift;
+                        out |= std::uint32_t(pc + (((gc - pc) * int(strength) + 0x80) >> 8)) << shift;
                     }
                     px = out;
                 }
@@ -443,7 +446,7 @@ const cSC4WinRegionView::PreparedCity& cSC4WinRegionView::Prepare(const cSC4Regi
                 std::uint32_t out = 0;
                 for (int shift = 0; shift <= 24; shift += 8) {
                     const std::uint32_t pc = (px >> shift) & 0xff, bc = (b >> shift) & 0xff, rc = (r >> shift) & 0xff;
-                    const std::uint32_t v = pc + ((((rc * ib + 0x80) >> 8) + bc) * ip + 0x80 >> 8);
+                    const std::uint32_t v = pc + (((((rc * ib + 0x80) >> 8) + bc) * ip + 0x80) >> 8);
                     out |= std::min<std::uint32_t>(v, 0xff) << shift;
                 }
                 prow[col] = px = out;
@@ -583,7 +586,129 @@ void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x
         }
     }
 
-    SC4_UNWIRED("cSC4WinRegionView::RenderTile: the selected-city grid is not drawn");
+    // Draw the selected-city grid outline on top of all cities (matching Win 0x7b497d..0x7b4a4f).
+    if (selected_) {
+        cRZRect rect;
+        GetRegionScreenRect(*selected_, rect);
+        const int left = rect.left - x;
+        const int top = rect.top - y;
+        const std::uint32_t rawColor = labelColour2_ ? labelColour2_ : 0x00ffff00u;
+        // 0xffff0000 is the Mac/DeSCAi4 endian representation of yellow (0x00ffff00)
+        const std::uint32_t selColor = (rawColor == 0xffff0000u) ? 0x00ffff00u : rawColor;
+        cIGZBuffer* mask = (mapMode_ != 0 && selected_->imageSmallAlt) ? selected_->imageSmallAlt : selected_->mask;
+        if (mapMode_ == 0 && !selected_->gridSpans.empty()) {
+            const cRZRect destRect{left, top, rect.right - x, rect.bottom - y};
+            DrawSpans(buffer, selected_->gridSpans, destRect, selColor);
+        } else if (mask) {
+            DrawGridFromMask(buffer, mask, left, top, selColor);
+        }
+    }
+}
+
+void cSC4WinRegionView::DrawSpans(cIGZBuffer* buffer, const std::vector<std::uint32_t>& spans, const cRZRect& destRect, std::uint32_t color) {
+    if (!buffer || spans.empty()) return;
+    const cRZRect tileArea = *buffer->GetBufferArea();
+    if (destRect.right <= tileArea.left || destRect.left >= tileArea.right ||
+        destRect.bottom <= tileArea.top || destRect.top >= tileArea.bottom) {
+        return;
+    }
+    if (!buffer->Lock(cIGZBuffer::kLockWrite)) return;
+    auto* destBits = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
+    const std::uint32_t pitch = buffer->GetColorSurfaceStride();
+
+    const std::uint32_t targetR = (color >> 16) & 0xffu;
+    const std::uint32_t targetG = (color >> 8) & 0xffu;
+    const std::uint32_t targetB = color & 0xffu;
+
+    std::size_t i = 0;
+    while (i + 1 < spans.size()) {
+        const std::uint32_t startMarker = spans[i++];
+        const std::uint32_t endMarker = spans[i++];
+        const int spanX = static_cast<int>(startMarker & 0xffffu);
+        const int spanY = static_cast<int>(startMarker >> 16);
+        const int spanXEnd = static_cast<int>(endMarker & 0xffffu);
+        const int spanLen = spanXEnd - spanX;
+        if (spanLen <= 0 || i + static_cast<std::size_t>(spanLen) > spans.size()) {
+            break;
+        }
+        const int dy = destRect.top + spanY;
+        if (dy >= tileArea.top && dy < tileArea.bottom) {
+            auto* row = reinterpret_cast<std::uint32_t*>(destBits + static_cast<std::size_t>(dy) * pitch);
+            for (int col = 0; col < spanLen; ++col) {
+                const std::uint32_t alpha = spans[i + static_cast<std::size_t>(col)];
+                if (alpha == 0) continue;
+                const int dx = destRect.left + spanX + col;
+                if (dx >= tileArea.left && dx < tileArea.right) {
+                    const std::uint32_t dstPx = row[dx];
+                    const std::uint32_t dstR = (dstPx >> 16) & 0xffu;
+                    const std::uint32_t dstG = (dstPx >> 8) & 0xffu;
+                    const std::uint32_t dstB = dstPx & 0xffu;
+
+                    const std::uint32_t outR = dstR + (((int(targetR) - int(dstR)) * int(alpha) + 128) >> 8);
+                    const std::uint32_t outG = dstG + (((int(targetG) - int(dstG)) * int(alpha) + 128) >> 8);
+                    const std::uint32_t outB = dstB + (((int(targetB) - int(dstB)) * int(alpha) + 128) >> 8);
+
+                    row[dx] = (dstPx & 0xff000000u) | (outR << 16) | (outG << 8) | outB;
+                }
+            }
+        }
+        i += static_cast<std::size_t>(spanLen);
+    }
+    buffer->Unlock(cIGZBuffer::kLockWrite);
+}
+
+void cSC4WinRegionView::DrawGridFromMask(cIGZBuffer* buffer, cIGZBuffer* mask, int left, int top, std::uint32_t color) {
+    if (!buffer || !mask) return;
+    const cRZRect tileArea = *buffer->GetBufferArea();
+    const int maskW = static_cast<int>(mask->Width());
+    const int maskH = static_cast<int>(mask->Height());
+    if (left + maskW <= tileArea.left || left >= tileArea.right ||
+        top + maskH <= tileArea.top || top >= tileArea.bottom) {
+        return;
+    }
+    if (!mask->Lock(cIGZBuffer::kLockRead)) return;
+    if (!buffer->Lock(cIGZBuffer::kLockWrite)) {
+        mask->Unlock(cIGZBuffer::kLockRead);
+        return;
+    }
+    const auto* mBits = static_cast<const std::uint8_t*>(mask->GetColorSurfaceBits());
+    const std::uint32_t mPitch = mask->GetColorSurfaceStride();
+    const std::uint32_t bpp = mask->GetBitsPerPixel();
+    auto* dBits = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
+    const std::uint32_t dPitch = buffer->GetColorSurfaceStride();
+
+    const std::uint32_t targetR = (color >> 16) & 0xffu;
+    const std::uint32_t targetG = (color >> 8) & 0xffu;
+    const std::uint32_t targetB = color & 0xffu;
+
+    const int y0 = std::max(0, tileArea.top - top);
+    const int y1 = std::min(maskH, tileArea.bottom - top);
+    const int x0 = std::max(0, tileArea.left - left);
+    const int x1 = std::min(maskW, tileArea.right - left);
+
+    for (int sy = y0; sy < y1; ++sy) {
+        const int dy = top + sy;
+        const auto* mrow = (mBits && bpp == 32) ? reinterpret_cast<const std::uint32_t*>(mBits + static_cast<std::size_t>(sy) * mPitch) : nullptr;
+        auto* drow = reinterpret_cast<std::uint32_t*>(dBits + static_cast<std::size_t>(dy) * dPitch);
+        for (int sx = x0; sx < x1; ++sx) {
+            const std::uint32_t mv = mrow ? mrow[sx] : mask->GetPixel(sx, sy);
+            const std::uint32_t strength = (mv >> 16) & 0xffu;
+            if (strength < 0x10) continue;
+            const int dx = left + sx;
+            const std::uint32_t dstPx = drow[dx];
+            const std::uint32_t dstR = (dstPx >> 16) & 0xffu;
+            const std::uint32_t dstG = (dstPx >> 8) & 0xffu;
+            const std::uint32_t dstB = dstPx & 0xffu;
+
+            const std::uint32_t outR = dstR + (((int(targetR) - int(dstR)) * int(strength) + 128) >> 8);
+            const std::uint32_t outG = dstG + (((int(targetG) - int(dstG)) * int(strength) + 128) >> 8);
+            const std::uint32_t outB = dstB + (((int(targetB) - int(dstB)) * int(strength) + 128) >> 8);
+
+            drow[dx] = (dstPx & 0xff000000u) | (outR << 16) | (outG << 8) | outB;
+        }
+    }
+    buffer->Unlock(cIGZBuffer::kLockWrite);
+    mask->Unlock(cIGZBuffer::kLockRead);
 }
 
 // RenderTile's label (Mac i386 0x005002da, the block after the city's picture): the city name and, below it, the mayor

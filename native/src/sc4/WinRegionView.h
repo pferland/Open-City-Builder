@@ -317,6 +317,8 @@ private:
     void UpdateSignpostChildText(cIGZWin* signpost, std::uint32_t id, const cIGZString& text);
     void UpdateSignpostChildFlag(cIGZWin* signpost, std::uint32_t id, int flag, bool on);
     void PositionSignpost(cSC4RegionViewCity& city);
+    void DrawSpans(cIGZBuffer* buffer, const std::vector<std::uint32_t>& spans, const cRZRect& destRect, std::uint32_t color);
+    void DrawGridFromMask(cIGZBuffer* buffer, cIGZBuffer* mask, int left, int top, std::uint32_t color);
 
     int regionIndex_ = 0;                       // +0x158 (see the header comment)
     cIGZBuffer* backdrop_ = nullptr;            // +0x160
@@ -326,7 +328,7 @@ private:
     std::uint32_t signpostType_ = 0;            // +0x178
     std::uint32_t signpostSubType_ = 0;         // +0x17c
     std::uint32_t labelColour1_ = 0;            // +0x180
-    std::uint32_t labelColour2_ = 0;            // +0x184
+    std::uint32_t labelColour2_ = 0x00ffff00;   // +0x184 (selected city outline: bright yellow)
     std::vector<cSC4RegionViewCity*> cities_;   // +0x188
     ITiledScrollingCanvas* canvas_ = nullptr;   // +0x1a0
     bool scrollIndicator_ = false;              // +0x1a8
