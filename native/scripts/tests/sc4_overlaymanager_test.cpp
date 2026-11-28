@@ -1052,6 +1052,48 @@ static void TestCofactors() {
         for (int k = 0; k < 4; ++k) CHECK(zeroAdj.m[r][k] == 0.0f);
 }
 
+static void TestLotFootprintDecals(FakeHost& host) {
+    host.quality = 2;
+    host.factory.sizeW = 64;
+    host.factory.sizeH = 64;
+    cSTEOverlayManager manager(&host);
+    manager.Init(nullptr, false, false);
+
+    auto* texture = new FakeTexture(42);
+
+    // 1x1 Lot (such as the Bus Stop): 16m wide, centered on cell (2, 3), i.e. x = 2*16 + 8 = 40m, z = 3*16 + 8 = 56m
+    const std::uint32_t busLotDecal = manager.AddDecal(texture, cS3DVector2{40.0f, 56.0f}, 16.0f, 0.0f);
+    CHECK((busLotDecal & 0x80000000u) != 0);
+    const cOverlay& busOverlay = manager.Overlays()[manager.Decals()[0].overlay];
+    CHECK(busOverlay.rect.left == 2 && busOverlay.rect.right == 3);
+    CHECK(busOverlay.rect.top == 3 && busOverlay.rect.bottom == 4);
+    // The decal rect is in half-open cell coordinates [left, right) x [top, bottom).
+    // Width and height in cells:
+    const int cellsX = busOverlay.rect.right - busOverlay.rect.left;
+    const int cellsZ = busOverlay.rect.bottom - busOverlay.rect.top;
+    CHECK(cellsX == 1);
+    CHECK(cellsZ == 1);
+    // When iterating [left, right), exactly 1 cell is traversed (not 2x2):
+    int iteratedCells = 0;
+    for (int z = busOverlay.rect.top; z < busOverlay.rect.bottom; ++z) {
+        for (int x = busOverlay.rect.left; x < busOverlay.rect.right; ++x) {
+            ++iteratedCells;
+        }
+    }
+    CHECK(iteratedCells == 1);
+
+    // 2x2 Lot: 32m wide, centered on cell (4, 4), i.e. x = 4*16 + 16 = 80m, z = 4*16 + 16 = 80m
+    const std::uint32_t lot2x2 = manager.AddDecal(texture, cS3DVector2{80.0f, 80.0f}, 32.0f, 0.0f);
+    CHECK((lot2x2 & 0x80000000u) != 0);
+    const cOverlay& overlay2x2 = manager.Overlays()[manager.Decals()[1].overlay];
+    CHECK(overlay2x2.rect.left == 4 && overlay2x2.rect.right == 6);
+    CHECK(overlay2x2.rect.top == 4 && overlay2x2.rect.bottom == 6);
+    CHECK(overlay2x2.rect.right - overlay2x2.rect.left == 2);
+    CHECK(overlay2x2.rect.bottom - overlay2x2.rect.top == 2);
+
+    texture->Release();
+}
+
 int main() {
     FakeHost host;
     TestRecordsAndSlots();
@@ -1062,6 +1104,7 @@ int main() {
     TestSpatialIndexAndStaticRects(host);
     TestDrawPass(host);
     TestCofactors();
+    TestLotFootprintDecals(host);
     // every fake texture was created by the test or its fake factory; the game only held references
     for (auto* t : FakeTexture::Textures()) delete t;
     for (auto* t : FakeStringTexture::Strings()) delete t;

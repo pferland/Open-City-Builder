@@ -201,13 +201,12 @@ public:
           if (!layer.manager) continue;
           if (layer.decals && !pieceShadows) continue;
           auto& slots = layer.manager->Overlays();
-          const int grow = layer.decals ? 1 : 0;
           for (std::uint32_t i = 0; i < slots.size(); ++i) {
             const cOverlay& overlay = slots[i];
             if (overlay.freeLink == -1 && (overlay.flags & kOverlayFlagShadow)) ++live;
             if (overlay.freeLink != -1 || (overlay.flags & 9u) != 9u || !overlay.texture) continue;
             const int x0 = std::max(0, overlay.rect.left), z0 = std::max(rowBegin, overlay.rect.top);
-            const int x1 = std::min(maxX, overlay.rect.right + grow), z1 = std::min(rowEnd, overlay.rect.bottom + grow);
+            const int x1 = std::min(maxX, overlay.rect.right), z1 = std::min(rowEnd, overlay.rect.bottom);
             if (x1 <= x0 || z1 <= z0) continue;
             // DrawShadows: the strength falls off with the location of the rectangle's centre (land pass), and a faint shadow is skipped
             const cS3DVector2 centre{8.0f * static_cast<float>(overlay.rect.left + overlay.rect.right), 8.0f * static_cast<float>(overlay.rect.top + overlay.rect.bottom)};

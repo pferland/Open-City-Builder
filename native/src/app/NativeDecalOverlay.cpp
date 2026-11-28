@@ -130,8 +130,8 @@ public:
                 const int textureId = overlay.texture ? overlay.texture->GlTextureId() : overlay.stringTexture ? overlay.stringTexture->GlTextureId() : 0;
                 if (!textureId) continue;
                 const int x0 = std::max(0, overlay.rect.left), z0 = std::max(0, overlay.rect.top);
-                // DrawRect (0x10072b342) hands the terrain view the rect with right / bottom + 1: the stored edges are inclusive cells
-                const int x1 = std::min(maxX, overlay.rect.right + 1), z1 = std::min(maxZ, overlay.rect.bottom + 1);
+                // overlay.rect right / bottom are already exclusive cell bounds (CeilEdge)
+                const int x1 = std::min(maxX, overlay.rect.right), z1 = std::min(maxZ, overlay.rect.bottom);
                 static int listed = 0;
                 if (Debug() && std::getenv("SC4_DECALDEBUG")[0] == '2' && listed++ < 400)
                     std::fprintf(stderr, "decal overlay m%d #%u rect %d,%d..%d,%d alpha %.2f rgb %.2f %.2f %.2f mode %u flags %llx tex %d\n", index, i,
@@ -142,8 +142,8 @@ public:
                     for (int r = 0; r < 4; ++r)
                         std::fprintf(stderr, "decal matrix row %d: %.5f %.5f %.5f %.5f\n", r, m.m[r][0], m.m[r][1], m.m[r][2], m.m[r][3]);
                     for (int corner = 0; corner < 4; ++corner) {
-                        const float wx = static_cast<float>((corner & 1) ? overlay.rect.right + 1 : overlay.rect.left) * 16.0f;
-                        const float wz = static_cast<float>((corner & 2) ? overlay.rect.bottom + 1 : overlay.rect.top) * 16.0f;
+                        const float wx = static_cast<float>((corner & 1) ? overlay.rect.right : overlay.rect.left) * 16.0f;
+                        const float wz = static_cast<float>((corner & 2) ? overlay.rect.bottom : overlay.rect.top) * 16.0f;
                         const float wy = g_terrain->GetAltitudeAtVertex(static_cast<int>(wx / 16.0f), static_cast<int>(wz / 16.0f));
                         std::fprintf(stderr, "decal uv %d: world %.0f,%.0f -> %.3f,%.3f\n", corner, wx, wz,
                                      wx * m.m[0][0] + wy * m.m[1][0] + wz * m.m[2][0] + m.m[3][0],
