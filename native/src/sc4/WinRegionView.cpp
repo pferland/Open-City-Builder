@@ -303,8 +303,8 @@ void cSC4WinRegionView::UpdateCity(cSC4RegionViewCity* city) {   // @ 0x10075d5e
 // strength per pixel (the grid), green = the label area. Not done: the sub-pixel Resample of the original.
 const cSC4WinRegionView::PreparedCity& cSC4WinRegionView::Prepare(const cSC4RegionViewCity& city) {
     PreparedCity& p = prepared_[&city];
-    cIGZBuffer* image = city.image;
-    cIGZBuffer* mask = city.mask;
+    cIGZBuffer* image = (mapMode_ != 0 && city.imageSmall) ? city.imageSmall : city.image;
+    cIGZBuffer* mask = (mapMode_ != 0 && city.imageSmallAlt) ? city.imageSmallAlt : city.mask;
     if (!p.pixels.empty() && p.image == image && p.mask == mask && p.grid == grid_ && p.gridColour == labelColour1_ && p.mapMode == mapMode_)
         return p;
     p = PreparedCity{};
@@ -359,6 +359,72 @@ const cSC4WinRegionView::PreparedCity& cSC4WinRegionView::Prepare(const cSC4Regi
         if (total > 0) {
             p.centerX = static_cast<int>((sumX + total / 2) / total);
             p.centerY = static_cast<int>((sumY + total / 2) / total);
+        }
+    }
+
+    // Fallback: If mapMode != 0 and no separate transportation thumbnail was provided,
+    // transform the satellite palette to the SC4 transportation map palette (slate-blue water, olive-slate topography)
+    // while preserving and enhancing visible transportation infrastructure (asphalt roads, avenues, rails, highways).
+    if (mapMode_ != 0 && (!city.imageSmall || city.imageSmall == city.image)) {
+        for (std::size_t i = 0; i < p.pixels.size(); ++i) {
+            std::uint32_t& px = p.pixels[i];
+            const std::uint32_t a = (px >> 24) & 0xffu;
+            if (a == 0) continue;
+            const float r = static_cast<float>((px >> 16) & 0xffu);
+            const float g = static_cast<float>((px >> 8) & 0xffu);
+            const float b = static_cast<float>(px & 0xffu);
+
+            // In satellite view, water has dominant blue channel (or cyan/deep blue tones)
+            const bool isWater = (b > r + 12.0f && b >= g * 0.85f) || (b > 85.0f && r < 65.0f && g < 145.0f);
+            if (isWater) {
+                // Slate blue water: #48598c (SC4 Deluxe water mean [72, 89, 140])
+                const float t = std::clamp((b - 50.0f) / 100.0f, 0.0f, 1.0f);
+                const auto tr = static_cast<std::uint32_t>(68.0f + t * (76.0f - 68.0f));
+                const auto tg = static_cast<std::uint32_t>(85.0f + t * (94.0f - 85.0f));
+                const auto tb = static_cast<std::uint32_t>(136.0f + t * (144.0f - 136.0f));
+                px = (a << 24) | (tr << 16) | (tg << 8) | tb;
+            } else {
+                const float maxC = std::max({r, g, b}), minC = std::min({r, g, b});
+                const float sat = maxC > 0.0f ? (maxC - minC) / maxC : 0.0f;
+                const bool isGreenGrass = (g > r + 3.0f && g > b + 2.0f);
+                const bool isWarmDirt = (r > b + 15.0f && g > b + 5.0f && r >= g);
+                const float lum = (r * 0.299f + g * 0.587f + b * 0.114f) / 255.0f;
+
+                // Transportation routes (asphalt roads, streets, avenues, rails, highways, bridges) have low saturation
+                // or distinctive markings, differing from natural green grass and brown dirt terrain.
+                const bool isTransit = (!isGreenGrass && !isWarmDirt &&
+                                        ((sat < 0.18f && lum >= 0.10f && lum <= 0.85f) ||
+                                         (r > 130.0f && g < 60.0f && b < 60.0f)));
+                if (isTransit) {
+                    // Enhance transit routes for high contrast against topographic terrain
+                    if (lum < 0.35f) {
+                        px = (a << 24) | 0x00323232u;  // dark rail / dark asphalt
+                    } else if (lum < 0.60f) {
+                        px = (a << 24) | 0x008c8c8cu;  // silver avenue / road (#8c8c8c)
+                    } else {
+                        px = (a << 24) | 0x00b4b4b4u;  // bright bridge / highway structure
+                    }
+                } else {
+                    // Land: convert to authentic SC4 Deluxe topographic olive-slate tones
+                    float tr = 0.0f, tg = 0.0f, tb = 0.0f;
+                    if (lum < 0.55f) {
+                        const float lt = lum / 0.55f;
+                        tr = 62.0f + lt * (110.0f - 62.0f);
+                        tg = 68.0f + lt * (115.0f - 68.0f);
+                        tb = 56.0f + lt * (85.0f - 56.0f);
+                    } else {
+                        const float lt = (lum - 0.55f) / 0.45f;
+                        tr = 110.0f + lt * (128.0f - 110.0f);
+                        tg = 115.0f + lt * (131.0f - 115.0f);
+                        tb = 85.0f + lt * (98.0f - 85.0f);
+                    }
+                    const float shadeMod = lum > 0.05f ? ((r + g + b) / (3.0f * (lum * 255.0f + 1.0f))) : 1.0f;
+                    const auto outR = static_cast<std::uint32_t>(std::clamp(tr * shadeMod, 0.0f, 255.0f));
+                    const auto outG = static_cast<std::uint32_t>(std::clamp(tg * shadeMod, 0.0f, 255.0f));
+                    const auto outB = static_cast<std::uint32_t>(std::clamp(tb * shadeMod, 0.0f, 255.0f));
+                    px = (a << 24) | (outR << 16) | (outG << 8) | outB;
+                }
+            }
         }
     }
 
@@ -448,7 +514,76 @@ void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x
         buffer->Unlock(cIGZBuffer::kLockWrite);
         DrawCityLabel(buffer, *city, p, left, top);
     }
-    SC4_UNWIRED("cSC4WinRegionView::RenderTile: the selected-city grid and the icons are not drawn");
+
+    // Draw airport and seaport icons in transportation map mode (or non-satellite map modes)
+    if (mapMode_ != 0) {
+        for (cSC4RegionViewCity* city : cities_) {
+            if (!city) continue;
+            for (const RegionViewCityIcon& icon : city->icons) {
+                if (!icon.image) continue;
+                const int iconW = static_cast<int>(icon.image->Width());
+                const int iconH = static_cast<int>(icon.image->Height());
+                const int iconLeft = icon.x - scrollX_ - x - iconW / 2;
+                const int iconTop = icon.y - scrollY_ - y - iconH / 2;
+                if (iconLeft + iconW <= tileArea.left || iconLeft >= tileArea.right ||
+                    iconTop + iconH <= tileArea.top || iconTop >= tileArea.bottom)
+                    continue;
+
+                if (!icon.image->Lock(cIGZBuffer::kLockRead)) continue;
+                if (!buffer->Lock(cIGZBuffer::kLockWrite)) {
+                    icon.image->Unlock(cIGZBuffer::kLockRead);
+                    continue;
+                }
+                destination = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
+                const auto* iconBits = static_cast<const std::uint8_t*>(icon.image->GetColorSurfaceBits());
+                const std::uint32_t iconStride = icon.image->GetColorSurfaceStride();
+                const std::uint32_t bpp = icon.image->GetBitsPerPixel();
+
+                const int srcX0 = std::max(0, tileArea.left - iconLeft);
+                const int srcX1 = std::min(iconW, tileArea.right - iconLeft);
+                const int srcY0 = std::max(0, tileArea.top - iconTop);
+                const int srcY1 = std::min(iconH, tileArea.bottom - iconTop);
+
+                for (int sy = srcY0; sy < srcY1; ++sy) {
+                    const int dy = iconTop + sy;
+                    auto* dstRow = reinterpret_cast<std::uint32_t*>(destination + static_cast<std::size_t>(dy) * destinationPitch);
+                    for (int sx = srcX0; sx < srcX1; ++sx) {
+                        const int dx = iconLeft + sx;
+                        std::uint32_t srcPx = 0;
+                        if (bpp == 32) {
+                            srcPx = reinterpret_cast<const std::uint32_t*>(iconBits + static_cast<std::size_t>(sy) * iconStride)[sx];
+                        } else if (bpp == 16) {
+                            const std::uint16_t px16 = reinterpret_cast<const std::uint16_t*>(iconBits + static_cast<std::size_t>(sy) * iconStride)[sx];
+                            const std::uint32_t r = ((px16 >> 11) & 0x1fu) * 255u / 31u;
+                            const std::uint32_t g = ((px16 >> 5) & 0x3fu) * 255u / 63u;
+                            const std::uint32_t b = (px16 & 0x1fu) * 255u / 31u;
+                            srcPx = 0xff000000u | (r << 16) | (g << 8) | b;
+                        }
+                        const std::uint32_t a = (srcPx >> 24) & 0xffu;
+                        if (a == 0) continue;
+                        if (a == 0xffu) {
+                            dstRow[dx] = srcPx;
+                            continue;
+                        }
+                        const std::uint32_t dstPx = dstRow[dx];
+                        const std::uint32_t invA = 255u - a;
+                        std::uint32_t outPx = 0xff000000u;
+                        for (int shift = 0; shift <= 16; shift += 8) {
+                            const std::uint32_t dc = (dstPx >> shift) & 0xffu;
+                            const std::uint32_t sc = (srcPx >> shift) & 0xffu;
+                            const std::uint32_t blended = (sc * a + dc * invA + 127u) / 255u;
+                            outPx |= (blended & 0xffu) << shift;
+                        }
+                        dstRow[dx] = outPx;
+                    }
+                }
+                buffer->Unlock(cIGZBuffer::kLockWrite);
+                icon.image->Unlock(cIGZBuffer::kLockRead);
+            }
+        }
+    }
+
+    SC4_UNWIRED("cSC4WinRegionView::RenderTile: the selected-city grid is not drawn");
 }
 
 // RenderTile's label (Mac i386 0x005002da, the block after the city's picture): the city name and, below it, the mayor
@@ -610,8 +745,11 @@ void cSC4WinRegionView::EnableTutorialArrow(bool on) {   // @ 0x10075dd48
 }
 
 void cSC4WinRegionView::SetMapMode(int mode) {   // @ 0x10075dd56
-    mapMode_ = mode;
-    InvalidateAllRegions();
+    if (mapMode_ != mode) {
+        mapMode_ = mode;
+        prepared_.clear();
+        InvalidateAllRegions();
+    }
 }
 
 void cSC4WinRegionView::SetScrollPos(int x, int y) {   // @ 0x10075d9dc

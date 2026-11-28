@@ -17,6 +17,7 @@
 #include "app/NativeUi.h"
 #include "app/NativeBuildingDevelopment.h"
 #include "app/NativeGrowthDevelopers.h"
+#include "app/NativeZoneDeveloperHost.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,10 @@
 #include "app/NativeDemolition.h"
 #include <list>
 #include "sc4/cSC4City.h"
+#include "sc4/cSC4ZoneManager.h"
+#include "sc4/ZoneDeveloper.h"
+#include "sc4/BuildingOccupant.h"
+#include "sc4/Lot.h"
 #include "sc4/Nation.h"
 #include "sc4/Region.h"
 #include "sc4/Simulator.h"
@@ -106,16 +111,209 @@ struct CityHost final : sc4::ICityHost {
                     terrain->GetAltitudeAtVertex(static_cast<std::int32_t>(x), static_cast<std::int32_t>(z));
             }
         }
-        std::uint32_t w = 0, h = 0;
-        std::vector<std::uint8_t> colorBgra, maskBgra, colorPng, maskPng;
-        if (!native::RenderRegionCityThumbnail(altitudes.data(), vertsX, vertsZ, terrain->GetSeaLevel(), w, h, colorBgra, maskBgra))
-            return false;
-        if (!native::EncodeBgraToPng(w, h, colorBgra, colorPng) || !native::EncodeBgraToPng(w, h, maskBgra, maskPng))
-            return false;
+        std::vector<native::RegionNetworkCell> netCells;
+        for (int cz = 0; cz < cellsZ; ++cz) {
+            for (int cx = 0; cx < cellsX; ++cx) {
+                const std::uint32_t mask = native::NativeNetworkTypesAt(cx, cz);
+                if (mask != 0) {
+                    netCells.push_back({static_cast<std::uint16_t>(cx), static_cast<std::uint16_t>(cz), mask});
+                }
+            }
+        }
+
+        // Collect zoned cells and developed lots
+        std::vector<native::RegionLotInfo> lots;
+        cIGZUnknown* zmUnknown = city->GetComponent(sc4::CityComponent::ZoneManager);
+        void* zmRaw = nullptr;
+        if (zmUnknown && zmUnknown->QueryInterface(0xe4fda3d4, &zmRaw) && zmRaw) {
+            auto* ser = static_cast<cIGZSerializable*>(zmRaw);
+            if (ser->GetGZCLSID() == sc4::kZoneManagerClassId) {
+                auto* zm = static_cast<sc4::cSC4ZoneManager*>(ser);
+                for (int cz = 0; cz < cellsZ; ++cz) {
+                    for (int cx = 0; cx < cellsX; ++cx) {
+                        const int zt = zm->GetZoneType(cx, cz);
+                        if (zt != 0) {
+                            lots.push_back({
+                                cx, cz, cx + 1, cz + 1,
+                                static_cast<std::uint8_t>(zt), 0, 0
+                            });
+                        }
+                    }
+                }
+            }
+            ser->Release();
+        }
+
+        cIGZUnknown* zdUnknown = city->GetComponent(sc4::CityComponent::ZoneDeveloper);
+        void* zdRaw = nullptr;
+        if (zdUnknown && zdUnknown->QueryInterface(0xe4fda3d4, &zdRaw) && zdRaw) {
+            auto* ser = static_cast<cIGZSerializable*>(zdRaw);
+            if (ser->GetGZCLSID() == sc4::cSC4ZoneDeveloper::kZoneDeveloperClassId) {
+                auto* zd = static_cast<sc4::cSC4ZoneDeveloper*>(ser);
+                for (const sc4::cSC4Lot* lot : zd->Lots()) {
+                    if (!lot) continue;
+                    int lx = 0, lz = 0;
+                    std::uint8_t sx = 0, sz = 0;
+                    lot->GetLocation(lx, lz);
+                    lot->GetSize(sx, sz);
+                    lots.push_back({
+                        lx, lz, lx + static_cast<int>(sx), lz + static_cast<int>(sz),
+                        lot->GetZoneType(), lot->GetState(), lot->GetOccupantWealth()
+                    });
+                }
+            }
+            ser->Release();
+        }
+
+        // Collect placed buildings
+        std::vector<native::RegionBuildingInfo> buildings;
+        cIGZUnknown* omUnknown = city->GetComponent(sc4::CityComponent::OccupantManager);
+        void* omRaw = nullptr;
+        if (omUnknown && omUnknown->QueryInterface(sc4::kGZIID_cISC4OccupantManager, &omRaw) && omRaw) {
+            auto* om = static_cast<sc4::cISC4OccupantManager*>(omRaw);
+            const float lo[3] = {-1e6f, -1e6f, -1e6f};
+            const float hi[3] = {1e6f, 1e6f, 1e6f};
+            sc4::OccupantList list;
+            om->GetOccupantsByBBox(list, lo, hi, sc4::kOccupantTypeBuilding, 0xffffffffu);
+            for (sc4::cISC4Occupant* o : list) {
+                if (!o) continue;
+                void* bRaw = nullptr;
+                if (!o->QueryInterface(sc4::kGZIID_cISC4BuildingOccupant, &bRaw) || !bRaw) continue;
+                auto* b = static_cast<sc4::cISC4BuildingOccupant*>(bRaw);
+                float minXyz[3] = {}, maxXyz[3] = {};
+                o->GetBoundingBox(minXyz, maxXyz);
+                const auto& profile = b->GetBuildingProfile();
+
+                // Find corresponding lot zone type
+                std::uint8_t lotZone = 0;
+                for (const auto& lot : lots) {
+                    if (minXyz[0] >= lot.minX * 16.0f - 8.0f && minXyz[0] <= lot.maxX * 16.0f + 8.0f &&
+                        minXyz[2] >= lot.minZ * 16.0f - 8.0f && minXyz[2] <= lot.maxZ * 16.0f + 8.0f) {
+                        lotZone = lot.zoneType;
+                        break;
+                    }
+                }
+
+                buildings.push_back({
+                    minXyz[0], minXyz[1], minXyz[2],
+                    maxXyz[0], maxXyz[1], maxXyz[2],
+                    profile.purpose, profile.wealth, lotZone
+                });
+                b->Release();
+            }
+            om->ReleaseOccupantList(list);
+            om->Release();
+        }
+
+        // Also check any buildings on lots (in case any were not yet indexed in OccupantManager)
+        if (zdUnknown && zdUnknown->QueryInterface(0xe4fda3d4, &zdRaw) && zdRaw) {
+            auto* ser = static_cast<cIGZSerializable*>(zdRaw);
+            if (ser->GetGZCLSID() == sc4::cSC4ZoneDeveloper::kZoneDeveloperClassId) {
+                auto* zd = static_cast<sc4::cSC4ZoneDeveloper*>(ser);
+                for (const sc4::cSC4Lot* lot : zd->Lots()) {
+                    if (!lot) continue;
+                    cIGZUnknown* bUnknown = lot->GetBuilding();
+                    if (!bUnknown) continue;
+                    void* bRaw = nullptr;
+                    if (bUnknown->QueryInterface(sc4::kGZIID_cISC4BuildingOccupant, &bRaw) && bRaw) {
+                        auto* b = static_cast<sc4::cISC4BuildingOccupant*>(bRaw);
+                        if (sc4::cISC4Occupant* occ = b->AsOccupant()) {
+                            float minXyz[3] = {}, maxXyz[3] = {};
+                            occ->GetBoundingBox(minXyz, maxXyz);
+                            bool found = false;
+                            for (auto& eb : buildings) {
+                                if (std::abs(eb.minX - minXyz[0]) < 1.0f && std::abs(eb.minZ - minXyz[2]) < 1.0f) {
+                                    if (eb.zoneType == 0) eb.zoneType = lot->GetZoneType();
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                const auto& profile = b->GetBuildingProfile();
+                                buildings.push_back({
+                                    minXyz[0], minXyz[1], minXyz[2],
+                                    maxXyz[0], maxXyz[1], maxXyz[2],
+                                    profile.purpose, profile.wealth, lot->GetZoneType()
+                                });
+                            }
+                        }
+                        b->Release();
+                    }
+                }
+            }
+            ser->Release();
+        }
+
+        // Ensure lots like airports (11) or seaports (12) have visible buildings if none were indexed
+        for (const auto& lot : lots) {
+            bool hasBuilding = false;
+            for (const auto& b : buildings) {
+                if (b.minX >= lot.minX * 16.0f - 8.0f && b.maxX <= lot.maxX * 16.0f + 8.0f &&
+                    b.minZ >= lot.minZ * 16.0f - 8.0f && b.maxZ <= lot.maxZ * 16.0f + 8.0f) {
+                    hasBuilding = true;
+                    break;
+                }
+            }
+            if (!hasBuilding) {
+                const float lx0 = static_cast<float>(lot.minX) * 16.0f;
+                const float lz0 = static_cast<float>(lot.minZ) * 16.0f;
+                const int cx = std::clamp(lot.minX, 0, static_cast<int>(vertsX - 1));
+                const int cz = std::clamp(lot.minZ, 0, static_cast<int>(vertsZ - 1));
+                const float groundY = std::max(terrain->GetSeaLevel(), altitudes[cz * vertsX + cx]);
+
+                if (lot.zoneType == 12) { // Seaport warehouse
+                    buildings.push_back({
+                        lx0 + 6.0f, groundY, lz0 + 6.0f,
+                        lx0 + 26.0f, groundY + 8.0f, lz0 + 20.0f,
+                        0, 2, 12
+                    });
+                }
+            }
+        }
+
+        // Collect trees / flora
+        std::vector<native::RegionFloraInfo> flora;
+        if (omUnknown && omUnknown->QueryInterface(sc4::kGZIID_cISC4OccupantManager, &omRaw) && omRaw) {
+            auto* om = static_cast<sc4::cISC4OccupantManager*>(omRaw);
+            const float lo[3] = {-1e6f, -1e6f, -1e6f};
+            const float hi[3] = {1e6f, 1e6f, 1e6f};
+            sc4::OccupantList list;
+            om->GetOccupantsByBBox(list, lo, hi, sc4::kOccupantTypeFlora, 0xffffffffu);
+            for (sc4::cISC4Occupant* o : list) {
+                if (!o) continue;
+                float pos[3] = {};
+                o->GetPosition(pos);
+                flora.push_back({pos[0], pos[1], pos[2]});
+            }
+            om->ReleaseOccupantList(list);
+            om->Release();
+        }
+
         const cGZPersistResourceKey colorKey{0x8a2482b9, 0x4a2482bb, 0};
         const cGZPersistResourceKey maskKey{0x8a2482b9, 0x4a2482bb, 2};
-        const bool okColor = segment.WriteRecord(colorKey, colorPng.data(), static_cast<std::uint32_t>(colorPng.size()));
-        const bool okMask = segment.WriteRecord(maskKey, maskPng.data(), static_cast<std::uint32_t>(maskPng.size()));
+
+        // Always render fresh satellite thumbnail with buildings, lots, networks, flora
+        std::uint32_t w = 0, h = 0;
+        std::vector<std::uint8_t> colorBgra, maskBgra, colorPng, maskPng;
+        bool okColor = false, okMask = false;
+        if (native::RenderRegionCityThumbnail(altitudes.data(), vertsX, vertsZ, terrain->GetSeaLevel(), w, h, colorBgra, maskBgra, false, &netCells, &buildings, &lots, &flora)) {
+            if (native::EncodeBgraToPng(w, h, colorBgra, colorPng) && native::EncodeBgraToPng(w, h, maskBgra, maskPng)) {
+                okColor = segment.WriteRecord(colorKey, colorPng.data(), static_cast<std::uint32_t>(colorPng.size()));
+                okMask = segment.WriteRecord(maskKey, maskPng.data(), static_cast<std::uint32_t>(maskPng.size()));
+            }
+        }
+
+        // Always render and write the transportation map thumbnails (instances 4 and 6) with network cells & lots
+        std::uint32_t wT = 0, hT = 0;
+        std::vector<std::uint8_t> colorTransBgra, maskTransBgra, colorTransPng, maskTransPng;
+        if (native::RenderRegionCityThumbnail(altitudes.data(), vertsX, vertsZ, terrain->GetSeaLevel(), wT, hT, colorTransBgra, maskTransBgra, true, &netCells, nullptr, &lots, nullptr)) {
+            if (native::EncodeBgraToPng(wT, hT, colorTransBgra, colorTransPng) && native::EncodeBgraToPng(wT, hT, maskTransBgra, maskTransPng)) {
+                const cGZPersistResourceKey transColorKey{0x8a2482b9, 0x4a2482bb, 4};
+                const cGZPersistResourceKey transMaskKey{0x8a2482b9, 0x4a2482bb, 6};
+                segment.WriteRecord(transColorKey, colorTransPng.data(), static_cast<std::uint32_t>(colorTransPng.size()));
+                segment.WriteRecord(transMaskKey, maskTransPng.data(), static_cast<std::uint32_t>(maskTransPng.size()));
+            }
+        }
         return okColor && okMask;
     }
     void PumpMessageServer2() override { if (cSC4App* app = BootApplication()) app->RunMessageServer2Pump(100, 500, 5000); }

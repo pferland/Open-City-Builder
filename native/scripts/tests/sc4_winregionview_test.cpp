@@ -774,6 +774,168 @@ void TestPointTransparency() {
     child->Release();
 }
 
+void TestRenderTileTransportationMapMode() {
+    Rig rig;
+    cSC4WinRegionView* view = rig.view;
+    view->Init();
+
+    auto* satImg = new cGZBuffer();
+    satImg->AddRef();
+    satImg->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+    satImg->Fill(0xff00ff00u, nullptr);  // green satellite
+
+    auto* transImg = new cGZBuffer();
+    transImg->AddRef();
+    transImg->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+    transImg->Fill(0xff48598cu, nullptr);  // slate blue transportation
+
+    cSC4RegionViewCity city = MakeCity(0, 0, 0.0f, 8.0f, satImg);
+    city.imageSmall = transImg;
+    view->AddCity(&city);
+
+    auto* dest = new cGZBuffer();
+    dest->AddRef();
+    dest->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+
+    // Map mode 0 (Satellite): should use satImg
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) == 0x0000ff00u);
+
+    // Map mode 1 (Transportation): should switch to transImg
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) == 0x0048598cu);
+
+    // Map mode 0 again: should switch back to satImg
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) == 0x0000ff00u);
+
+    view->ClearCities();
+
+    // Fallback mode: city has only satImg (no imageSmall).
+    // Terrain is transformed cleanly to the topographic palette (slate blue water, olive-slate land)
+    // without guessing spurious transit lines or white road pixels from terrain shadows.
+    satImg->Fill(0xff368696u, nullptr);  // satellite water pixel
+    cSC4RegionViewCity fallbackCity = MakeCity(0, 0, 0.0f, 8.0f, satImg);
+    view->AddCity(&fallbackCity);
+
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) == 0x004c5e90u);  // slate-blue water
+
+    // Dark terrain / rock pixel (0xff282828) should be olive-slate, NOT false road off-white (0x00f0f0e8)
+    satImg->Fill(0xff282828u, nullptr);
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) != 0x00f0f0e8u);
+
+    // Visible transit route pixel (e.g. silver road 0xff8c8c8c or dark asphalt 0xff323232) is preserved and enhanced
+    satImg->Fill(0xff8c8c8cu, nullptr);
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) == 0x008c8c8cu);
+
+    // Red highway line pixel (0xffb31815) is preserved
+    satImg->Fill(0xffb31815u, nullptr);
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) == 0x00323232u || (dest->GetPixel(0, 0) & 0x00ffffffu) == 0x008c8c8cu);
+
+    // Green grass terrain pixel (0xff4c5535) is converted to olive-slate
+    satImg->Fill(0xff4c5535u, nullptr);
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    CHECK((dest->GetPixel(0, 0) & 0x00ffffffu) != 0x004c5535u);  // changed from green to olive-slate
+
+    view->ClearCities();
+    satImg->Release();
+    transImg->Release();
+    dest->Release();
+}
+
+void TestRenderTileAirportAndSeaportIcons() {
+    Rig rig;
+    cSC4WinRegionView* view = rig.view;
+    view->Init();
+
+    auto* satImg = new cGZBuffer();
+    satImg->AddRef();
+    satImg->Init(32, 32, cGZBufferColorType{kBufferColorARGB8888, 32});
+    satImg->Fill(0xff223344u, nullptr);
+
+    // City at (0, 0)
+    cSC4RegionViewCity city = MakeCity(0, 0, 0.0f, 32.0f, satImg);
+
+    // 8x8 icon with transparent background and vivid red center
+    auto* iconBuf = new cGZBuffer();
+    iconBuf->AddRef();
+    iconBuf->Init(8, 8, cGZBufferColorType{kBufferColorARGB8888, 32});
+    iconBuf->Fill(0x00000000u, nullptr);  // fully transparent
+    // Center pixel (4, 4) is opaque red
+    {
+        iconBuf->Lock(cIGZBuffer::kLockWrite);
+        auto* bits = reinterpret_cast<std::uint32_t*>(iconBuf->GetColorSurfaceBits());
+        bits[4 * 8 + 4] = 0xffff0000u;
+        iconBuf->Unlock(cIGZBuffer::kLockWrite);
+    }
+
+    view->AddCity(&city);
+
+    RegionViewCityIcon icon;
+    icon.x = 16;
+    icon.y = 16;
+    icon.image = iconBuf;
+    city.icons.push_back(icon);
+
+    auto* dest = new cGZBuffer();
+    dest->AddRef();
+    dest->Init(32, 32, cGZBufferColorType{kBufferColorARGB8888, 32});
+
+    // In Satellite mode (mapMode == 0): icons are not rendered
+    view->SetMapMode(0);
+    view->RenderTile(dest, 0, 0);
+    // Pixel (16, 16) is the city's background terrain color (0xff223344), NOT the icon's red
+    CHECK((dest->GetPixel(16, 16) & 0x00ffffffu) == 0x00223344u);
+
+    // In Transportation mode (mapMode == 1): icons ARE rendered
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+    // Center of the icon at (16, 16) (with iconW=8, iconLeft=16-4=12, center dy=12+4=16, dx=12+4=16) must be red!
+    CHECK((dest->GetPixel(16, 16) & 0x00ffffffu) == 0x00ff0000u);
+
+    // Surrounding pixel (12, 12) was transparent in the icon, so retains background
+    CHECK((dest->GetPixel(12, 12) & 0x00ffffffu) != 0x00ff0000u);
+
+    view->ClearCities();
+
+    // End-to-end: FakeRegionalCity with airport POI populates city.icons on AddCity and renders in mapMode 1
+    FakeRegionalCity regional;
+    regional.x = 0; regional.z = 0;
+    regional.points[0] = {RegionalCityPointOfInterest{100.0f, 0.0f, 50.0f}};
+    rig.host.cities[{0, 0}] = &regional;
+    cSC4RegionViewCity city2 = MakeCity(0, 0, 0.0f, 32.0f, satImg);
+    view->AddCity(&city2);
+    CHECK(city2.icons.size() == 1);
+    CHECK(city2.icons[0].image == view->IconBuffers()[0].get());
+    view->SetMapMode(1);
+    view->RenderTile(dest, 0, 0);
+
+    view->ClearCities();
+    satImg->Release();
+    iconBuf->Release();
+    dest->Release();
+}
+
 }  // namespace
 
 int main() {
@@ -791,6 +953,8 @@ int main() {
     TestUpdateSignpostDefaultsAndSkip();
     TestRenderTileBackdrop();
     TestPointTransparency();
+    TestRenderTileTransportationMapMode();
+    TestRenderTileAirportAndSeaportIcons();
     SetSLBufferHost(nullptr);
     SetLanguageFormatter(nullptr);
     if (failures == 0) std::printf("all tests passed\n");

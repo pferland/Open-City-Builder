@@ -109,13 +109,15 @@ template <class T> T* CityPart(const cISC4City* city, sc4::CityComponent c) {
 
 // SL::spAirportDeveloper / spSeaportDeveloper vslot 0x20 GetAllPortLots: every lot in its livable state adds its centre
 // (lot vslots 0x94 IsInLivableState, 0x3c GetCenter); each lot's reference is released (vslot 8).
+// For ploppable civic/port lots like airports and seaports, the lot state is kLotStateOccupied (2) or kLotStateLivable (3).
 template <class Developer> void PortPointsOfInterest(cIGZUnknown* service, std::vector<cISC4RegionalCity::PointOfInterest>& out) {
     auto* developer = dynamic_cast<Developer*>(service);
     if (!developer) return;
     std::vector<sc4::cSC4Lot*> lots;
     developer->GetAllPortLots(lots);
     for (sc4::cSC4Lot* lot : lots) {
-        if (lot->IsInLivableState()) {
+        if (!lot) continue;
+        if (lot->GetState() != sc4::kLotStateDemolishable && lot->GetState() != sc4::kLotStateUnbuilt) {
             float xyz[3] = {0.0f, 0.0f, 0.0f};
             lot->GetCenter(xyz);
             out.push_back(cISC4RegionalCity::PointOfInterest{xyz[0], xyz[1], xyz[2]});

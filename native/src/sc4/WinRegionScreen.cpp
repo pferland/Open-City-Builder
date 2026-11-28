@@ -506,6 +506,7 @@ bool cSC4WinRegionScreen::Shutdown() {   // @ 0x100239aa0
         }
     }
     // The original destructs every city in place and then resets the vector's end pointer.
+    for (RegionViewCity& c : cities_) SetCitySnapshotsToDefault(c);
     cities_.clear();
     ShutdownApplicationServices();
     ReleaseUnknown(graphicSystem_);
@@ -720,6 +721,7 @@ void cSC4WinRegionScreen::PutCitiesInView() {   // @ 0x100236398 (PARTIAL)
             const int depthA = a.x + a.z + (1 << (a.size & 0x1f)), depthB = b.x + b.z + (1 << (b.size & 0x1f));
             return depthA < depthB || (depthA == depthB && a.x < b.x);
         });
+        for (RegionViewCity& c : cities_) SetCitySnapshotsToDefault(c);
         cities_.clear();
         for (const cISC4Region::cLocation& location : locations) {
             RegionViewCity city;
@@ -738,13 +740,21 @@ void cSC4WinRegionScreen::PutCitiesInView() {   // @ 0x100236398 (PARTIAL)
             // here already carries its alpha.)
             IWinBuffer* image = nullptr;
             IWinBuffer* mask = nullptr;
-            if (host->LoadCityThumbnails(location.x, location.z, &image, &mask) && image) {
+            IWinBuffer* imageSmall = nullptr;
+            IWinBuffer* maskSmall = nullptr;
+            if (host->LoadCityThumbnails(location.x, location.z, &image, &mask, &imageSmall, &maskSmall) && image) {
                 SC4_UNWIRED("cSC4WinRegionScreen::PutCitiesInView: thumbnail resample by the map-position fraction, mask to alpha and span lists not done");
                 city.snapshot = image;
                 city.mask = mask;
+                city.snapshotSmall = imageSmall;
+                city.maskSmall = maskSmall;
+                imageSmall = nullptr;
+                maskSmall = nullptr;
             }
             ReleaseBuffer(image);
             ReleaseBuffer(mask);
+            ReleaseBuffer(imageSmall);
+            ReleaseBuffer(maskSmall);
             cities_.push_back(std::move(city));
         }
     }
@@ -1380,12 +1390,7 @@ bool cSC4WinRegionScreen::GZOnCommand(std::uint32_t command, std::uint64_t param
                     preferences[kPrefsMapMode] = static_cast<std::uint8_t>(i);
                 }
             }
-            void* raw = nullptr;
-            if (GetChildAs(id, gz::kGZIID_cIGZWinBtn, &raw) && raw) {
-                auto* button = static_cast<gz::cIGZWinBtn*>(raw);
-                button->SetChecked(id == param);
-                button->Release();
-            }
+            nsGZWinUtils::SetButtonToggleState(this, id, id == param);
         }
         nsGZWinUtils::SetWindowVisible(this, 0xbb0f5e7, param != kRegionScreenMapModeButtonIds[0] && !panelsVisible_,
                                        true);

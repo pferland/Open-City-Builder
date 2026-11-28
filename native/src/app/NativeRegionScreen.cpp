@@ -204,7 +204,72 @@ public:
     double GetBudget() const override { return Concrete(city_)->GetBudget(); }
     int GetTutorialGUID() const override { return Concrete(city_)->GetTutorialGUID(); }
     bool IsTutorial() const override { return Concrete(city_)->IsTutorial(); }
-    void GetPointsOfInterest(int, std::vector<RegionalCityPointOfInterest>&) override {}
+    void GetPointsOfInterest(int type, std::vector<RegionalCityPointOfInterest>& out) override {
+        out.clear();
+        if (!city_) return;
+        std::vector<cISC4RegionalCity::PointOfInterest> pts;
+        Concrete(city_)->GetPointsOfInterest(static_cast<cISC4RegionalCity::PointOfInterestType>(type), pts);
+        for (const auto& p : pts) {
+            out.push_back({p.x, p.y, p.z});
+        }
+
+        // Fallback: If no POIs were stored in the regional city record (e.g. city was saved prior to POI fix),
+        // extract active airport or seaport lots directly from the city package.
+        if (out.empty()) {
+            auto it = fallbackPois_.find(type);
+            if (it != fallbackPois_.end()) {
+                out = it->second;
+                return;
+            }
+            cRZString savePath;
+            Concrete(city_)->GetCitySaveFilePath(savePath);
+            if (savePath.Strlen() > 0) {
+                dbpf::Package package;
+                if (package.Open(savePath.ToChar())) {
+                    const uint32_t targetType = (type == 0) ? 0xaa2049a1 : 0xea230a28;
+                    const uint32_t targetDevId = (type == 0) ? 0xca270e9d : 0xea29ad92;
+                    const dbpf::Entry* entry = package.FindFirstOfType(targetType);
+                    std::vector<uint8_t> bytes;
+                    if (entry && package.Read(*entry, bytes)) {
+                        std::vector<float> altitudes;
+                        uint32_t verts = 0;
+                        const dbpf::Entry* altEntry = package.Find(0xa9dd6ff4, 0xe98f9525, 1);
+                        std::vector<uint8_t> altBytes;
+                        if (altEntry && package.Read(*altEntry, altBytes) && altBytes.size() >= 2 + 65 * 65 * sizeof(float)) {
+                            const size_t floatCount = (altBytes.size() - 2) / sizeof(float);
+                            const auto side = static_cast<uint32_t>(std::round(std::sqrt(static_cast<double>(floatCount))));
+                            if (static_cast<size_t>(side) * side == floatCount) {
+                                verts = side;
+                                altitudes.resize(floatCount);
+                                std::memcpy(altitudes.data(), altBytes.data() + 2, floatCount * sizeof(float));
+                            }
+                        }
+
+                        for (size_t i = 0; i + 10 <= bytes.size(); ++i) {
+                            const uint16_t ver = static_cast<uint16_t>(bytes[i] | (bytes[i + 1] << 8));
+                            const uint32_t dev = static_cast<uint32_t>(bytes[i + 2] | (bytes[i + 3] << 8) | (bytes[i + 4] << 16) | (bytes[i + 5] << 24));
+                            if (ver == 1 && dev == targetDevId) {
+                                const uint16_t count = static_cast<uint16_t>(bytes[i + 8] | (bytes[i + 9] << 8));
+                                size_t pos = i + 10;
+                                for (uint16_t c = 0; c < count && pos + 10 <= bytes.size(); ++c, pos += 10) {
+                                    const int16_t cellX = static_cast<int16_t>(bytes[pos + 6] | (bytes[pos + 7] << 8));
+                                    const int16_t cellZ = static_cast<int16_t>(bytes[pos + 8] | (bytes[pos + 9] << 8));
+                                    float y = 250.0f;
+                                    if (verts > 0 && cellX >= 0 && cellZ >= 0 &&
+                                        static_cast<uint32_t>(cellX) < verts && static_cast<uint32_t>(cellZ) < verts) {
+                                        y = altitudes[static_cast<size_t>(cellZ) * verts + static_cast<size_t>(cellX)];
+                                    }
+                                    out.push_back({(static_cast<float>(cellX) + 0.5f) * 16.0f, y, (static_cast<float>(cellZ) + 0.5f) * 16.0f});
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            fallbackPois_[type] = out;
+        }
+    }
     RegionCityRef* Ref() { return &ref_; }
     std::string SavePath() const { cRZString path; city_->GetCitySaveFilePath(path); return path.ToChar(); }
     void Adopt() { ref_ = static_cast<IRegionalCity*>(this); }
@@ -213,6 +278,7 @@ private:
     cISC4RegionalCity* city_;
     std::uint32_t refs_ = 0;
     RegionCityRef ref_;
+    std::map<int, std::vector<RegionalCityPointOfInterest>> fallbackPois_;
 };
 
 // One adapter per regional city, found by its cell. (The region's cells map every cell of a city to the same record.)
@@ -383,12 +449,22 @@ public:
         mirror->mapX = city.mapX; mirror->mapY = city.mapY; mirror->size = city.size;
         if (city.snapshot) mirror->image = static_cast<BitmapBuffer*>(city.snapshot.get())->Pixels();
         if (city.mask) mirror->mask = static_cast<BitmapBuffer*>(city.mask.get())->Pixels();
+        if (city.snapshotSmall) mirror->imageSmall = static_cast<BitmapBuffer*>(city.snapshotSmall)->Pixels();
+        if (city.maskSmall) mirror->imageSmallAlt = static_cast<BitmapBuffer*>(city.maskSmall)->Pixels();
         BuildHitSpans(*mirror);
         mirrors_.push_back(mirror);
         copies_.push_back(std::make_unique<RegionViewCity>(city));
         view_->AddCity(mirror);
     }
-    void UpdateCity(RegionViewCity* city) override { if (auto* m = MirrorOf(city->x, city->z)) view_->UpdateCity(m); }
+    void UpdateCity(RegionViewCity* city) override {
+        if (auto* m = MirrorOf(city->x, city->z)) {
+            if (city->snapshot) m->image = static_cast<BitmapBuffer*>(city->snapshot.get())->Pixels();
+            if (city->mask) m->mask = static_cast<BitmapBuffer*>(city->mask.get())->Pixels();
+            if (city->snapshotSmall) m->imageSmall = static_cast<BitmapBuffer*>(city->snapshotSmall)->Pixels();
+            if (city->maskSmall) m->imageSmallAlt = static_cast<BitmapBuffer*>(city->maskSmall)->Pixels();
+            view_->UpdateCity(m);
+        }
+    }
     void SetScrollPos(int x, int y) override { view_->SetScrollPos(x, y); }
     RegionViewCity* GetCityAtPoint(int x, int y) override { return CopyOf(view_->GetCityAtPoint(x, y)); }
     RegionViewCity* GetSelectedCity() override { return CopyOf(view_->GetSelectedCity()); }
@@ -575,8 +651,10 @@ public:
         return image ? new BitmapBuffer(image) : nullptr;
     }
     IWinBuffer* CreateBlankDisplayBuffer() override { return new BitmapBuffer(); }
-    // The pictures a city file carries for the region map: PNG records {0x8a2482b9, 0x4a2482bb, 0} (the city's block) and 2 (its mask).
-    bool LoadCityThumbnails(int x, int z, IWinBuffer** image, IWinBuffer** mask) override {
+    // The pictures a city file carries for the region map: PNG records {0x8a2482b9, 0x4a2482bb, 0} (satellite) and 2 (its mask),
+    // and {0x8a2482b9, 0x4a2482bb, 4} (transportation map) and 6 (its mask).
+    bool LoadCityThumbnails(int x, int z, IWinBuffer** image, IWinBuffer** mask,
+                            IWinBuffer** imageSmall = nullptr, IWinBuffer** maskSmall = nullptr) override {
         cISC4Region* region = ActiveRegion();
         cRZAutoRefCount<cISC4RegionalCity>* holder = region ? region->GetCity(x, z) : nullptr;
         if (holder && holder->get() && DecodeFunction()) {
@@ -593,6 +671,9 @@ public:
                 };
                 *image = load(0);
                 *mask = load(2);
+                if (imageSmall) *imageSmall = load(4);
+                if (maskSmall) *maskSmall = load(6);
+
                 if (*image) {
                     if (std::getenv("SC4_DEBUG")) std::printf("region: city %d,%d thumbnail loaded from %s\n", x, z, path.ToChar());
                     return true;
@@ -615,12 +696,29 @@ public:
                 for (std::size_t i = 0; i < sub.size(); ++i) altitudes[i] = static_cast<float>(sub[i]) * scale;
                 std::uint32_t tw = 0, th = 0;
                 std::vector<std::uint8_t> colorBgra, maskBgra;
-                if (native::RenderRegionCityThumbnail(altitudes.data(), verts, verts, seaLevel, tw, th, colorBgra, maskBgra)) {
+                if (native::RenderRegionCityThumbnail(altitudes.data(), verts, verts, seaLevel, tw, th, colorBgra, maskBgra, false)) {
                     cGZBuffer* imgBuf = BufferFromBgra(tw, th, colorBgra);
                     cGZBuffer* mskBuf = BufferFromBgra(tw, th, maskBgra);
                     if (imgBuf && mskBuf) {
                         *image = new BitmapBuffer(imgBuf);
                         *mask = new BitmapBuffer(mskBuf);
+
+                        // Also render transportation thumbnail for map mode 1
+                        if (imageSmall && maskSmall) {
+                            std::uint32_t twT = 0, thT = 0;
+                            std::vector<std::uint8_t> colorTransBgra, maskTransBgra;
+                            if (native::RenderRegionCityThumbnail(altitudes.data(), verts, verts, seaLevel, twT, thT, colorTransBgra, maskTransBgra, true)) {
+                                cGZBuffer* imgTBuf = BufferFromBgra(twT, thT, colorTransBgra);
+                                cGZBuffer* mskTBuf = BufferFromBgra(twT, thT, maskTransBgra);
+                                if (imgTBuf && mskTBuf) {
+                                    *imageSmall = new BitmapBuffer(imgTBuf);
+                                    *maskSmall = new BitmapBuffer(mskTBuf);
+                                } else {
+                                    if (imgTBuf) imgTBuf->Release();
+                                    if (mskTBuf) mskTBuf->Release();
+                                }
+                            }
+                        }
                         return true;
                     }
                     if (imgBuf) imgBuf->Release();
