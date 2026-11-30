@@ -1005,9 +1005,9 @@ int main() {
         world.host.readOccupant = nullptr;
         restored->SetPath(nullptr, 0, nullptr, true);
         CHECK(restored->Release() == 0);
-        // a version other than 2 is refused
+        // a version outside 2..3 is refused
         PortMemoryOStream newer;
-        newer.SetUint16(3);
+        newer.SetUint16(4);
         PortMemoryIStream newerIn(newer.bytes().data(), newer.bytes().size());
         cSC4TrafficAutomaton* refused = MakeAutomaton(world);
         CHECK(!refused->Read(newerIn));
@@ -1036,6 +1036,28 @@ int main() {
         automaton->SetPath(nullptr, 0, nullptr, true);
         CHECK(automaton->Release() == 0);
         info->Release();
+    }
+
+    // ---- wide routes (> 255 cells, version 3 round trip) -----------------------------------------------------------
+    {
+        World world;
+        cSC4TrafficAutomaton* automaton = MakeAutomaton(world);
+        std::deque<RouteData> wideRoute{
+            RouteData{450, 450, 1},
+            RouteData{900, 900, 3},
+        };
+        CHECK(automaton->SetRouteInfo(wideRoute, false, false));
+        PortMemoryOStream out;
+        CHECK(automaton->Write(out));
+        CHECK(out.bytes().size() >= 2 && out.bytes()[0] == 3 && out.bytes()[1] == 0);
+        PortMemoryIStream in(out.bytes().data(), out.bytes().size());
+        cSC4TrafficAutomaton* loaded = MakeAutomaton(world);
+        CHECK(loaded->Read(in));
+        CHECK(loaded->GetRouteInfo().size() == 2);
+        CHECK(loaded->GetRouteInfo()[0].x == 450 && loaded->GetRouteInfo()[0].z == 450);
+        CHECK(loaded->GetRouteInfo()[1].x == 900 && loaded->GetRouteInfo()[1].z == 900 && loaded->GetRouteInfo()[1].travelType == 3);
+        CHECK(loaded->Release() == 0);
+        CHECK(automaton->Release() == 0);
     }
 
     if (failures == 0) std::printf("sc4_trafficautomaton: all checks passed\n");

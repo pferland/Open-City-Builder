@@ -15,12 +15,19 @@ void cSC4CompressedRouteReader::SetData(const std::vector<std::uint8_t>* data) {
     data_ = data;
     cursor_ = 0;
     stepsLeft_ = 0;
+    wideCoords_ = false;
+    auto readCoord = [&]() -> std::int16_t {
+        const std::uint16_t lo = cursor_ < data->size() ? (*data)[cursor_++] : 0;
+        if (!wideCoords_) return static_cast<std::int16_t>(lo);
+        const std::uint16_t hi = cursor_ < data->size() ? (*data)[cursor_++] : 0;
+        return static_cast<std::int16_t>(lo | (hi << 8));
+    };
     if (data && !data->empty()) {
-        next_.type = static_cast<std::uint8_t>((*data)[cursor_++] & 0x3f);
-        next_.x = static_cast<std::int16_t>(cursor_ < data->size() ? (*data)[cursor_] : 0);
-        ++cursor_;
-        next_.z = static_cast<std::int16_t>(cursor_ < data->size() ? (*data)[cursor_] : 0);
-        ++cursor_;
+        const std::uint8_t header = (*data)[cursor_++];
+        wideCoords_ = (header & 0x80) != 0;
+        next_.type = static_cast<std::uint8_t>(header & 0x3f);
+        next_.x = readCoord();
+        next_.z = readCoord();
         next_.runStep = 0;
         next_.entrySide = 0xff;
         done_ = false;
@@ -57,19 +64,23 @@ bool cSC4CompressedRouteReader::GetNext(CompressedRouteCell& out) {
         if ((token & 0x40) == 0) {
             // A jump: the next cell is given outright. The exit side is the straight side towards it (two cells or more away
             // on one axis still counts), 0xff for a diagonal.
-            const std::uint8_t nx = cursor_ < data.size() ? data[cursor_] : 0;
-            ++cursor_;
-            const std::uint8_t nz = cursor_ < data.size() ? data[cursor_] : 0;
-            ++cursor_;
-            next_.x = static_cast<std::int16_t>(nx);
-            next_.z = static_cast<std::int16_t>(nz);
+            auto readJumpCoord = [&]() -> std::int16_t {
+                const std::uint16_t lo = cursor_ < data.size() ? data[cursor_++] : 0;
+                if (!wideCoords_) return static_cast<std::int16_t>(lo);
+                const std::uint16_t hi = cursor_ < data.size() ? data[cursor_++] : 0;
+                return static_cast<std::int16_t>(lo | (hi << 8));
+            };
+            const std::int16_t nx = readJumpCoord();
+            const std::int16_t nz = readJumpCoord();
+            next_.x = nx;
+            next_.z = nz;
             next_.runStep = 0;
             next_.crossing = static_cast<std::uint8_t>(token >> 7);
             // The larger axis wins when both differ (a tie goes to z). Two or more cells along x leave through that x side; one
             // cell along x is a sideways hop with no exit side: the entry is blanked and carries over to the next cell. Along z
             // the side is -z only for two or more cells back (traffic-simulator.md 4.3; i386 0x00098e1c..0x00098ebc).
-            int dx = static_cast<int>(static_cast<std::int16_t>(nx)) - out.x;
-            int dz = static_cast<int>(static_cast<std::int16_t>(nz)) - out.z;
+            int dx = static_cast<int>(nx) - out.x;
+            int dz = static_cast<int>(nz) - out.z;
             if (dx != 0 && dz != 0) {
                 const int ax = dx < 0 ? -dx : dx, az = dz < 0 ? -dz : dz;
                 if (az < ax) dz = 0;

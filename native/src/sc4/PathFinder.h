@@ -34,10 +34,30 @@ constexpr std::uint32_t kGZIID_cISC4PathFinder = 0xaa0db766;
 constexpr int kCellStepX[4] = {-1, 0, 1, 0};   // kDX 0x100a170f0
 constexpr int kCellStepZ[4] = {0, -1, 0, 1};   // kDZ 0x100a17100
 
-// One search state (0x30 bytes). key: bits 0..7 z, 8..15 x, 16..23 travel type, 24..25 direction, 26.. parent's direction,
-// bit 28 = start node, bit 31 = the node sits one step (kCellStepX/Z[direction]) outside the key's cell.
+// One search state (0x30+ bytes). Key preserves the 32-bit layout whenever 0 <= x,z <= 255:
+//   bits 0..7 z, 8..15 x, 16..23 travel type, 24..25 direction, 26..27 parent's direction,
+//   bit 28 = start node, bit 31 = the node sits one step (kCellStepX/Z[direction]) outside the key's cell.
+// Coordinates outside 0..255 set bit 62 (kWideTripKeyBit) and widen x,z to 16 bits each:
+//   bits 0..15 z, 16..31 x, 32..39 travel type, 40..41 direction, 42..43 parent's direction,
+//   bit 44 = start node, bit 63 = outside flag.
+constexpr std::uint64_t kWideTripKeyBit = std::uint64_t{1} << 62;
+
+inline std::uint64_t MakeTripKey(int x, int z, std::uint8_t direction, std::uint8_t travelType,
+                                 std::uint8_t parentDir, bool startNode, bool outside) {
+    if (static_cast<unsigned>(x) <= 0xffu && static_cast<unsigned>(z) <= 0xffu) {
+        return std::uint64_t(std::uint32_t(z & 0xff) | (std::uint32_t(x & 0xff) << 8) |
+                             (std::uint32_t(travelType) << 16) | (std::uint32_t(direction & 3u) << 24) |
+                             (std::uint32_t(parentDir & 3u) << 26) | (startNode ? (1u << 28) : 0u) |
+                             (outside ? 0x80000000u : 0u));
+    }
+    return kWideTripKeyBit | std::uint64_t(std::uint16_t(z)) | (std::uint64_t(std::uint16_t(x)) << 16) |
+           (std::uint64_t(travelType) << 32) | (std::uint64_t(direction & 3u) << 40) |
+           (std::uint64_t(parentDir & 3u) << 42) | (startNode ? (std::uint64_t{1} << 44) : 0ull) |
+           (outside ? (std::uint64_t{1} << 63) : 0ull);
+}
+
 struct TripNode {
-    std::uint32_t key = 0;            // +0
+    std::uint64_t key = 0;            // +0
     TripNode* parent = nullptr;       // +8
     float cost = 0.0f;                // +0x10
     float score = 0.0f;               // +0x14 (cost + heuristic)
@@ -51,8 +71,8 @@ struct TripNode {
     std::uint32_t heapIndex = 0;      // +0x2c
 };
 
-// 0x1000d3ccc: splits a node key into travel type, x and z (bit 31 shifts the cell one step in the stored direction).
-void ParseTripLocation(std::uint32_t key, std::uint8_t& travelType, std::int16_t& x, std::int16_t& z);
+// 0x1000d3ccc: splits a node key into travel type, x and z (outside bit shifts the cell one step in the stored direction).
+void ParseTripLocation(std::uint64_t key, std::uint8_t& travelType, std::int16_t& x, std::int16_t& z);
 
 // 0x1000d4dd4 / 0x1000d2468 / 0x1000d169c: nodes live in 0x1000-node blocks that are zeroed once; 0xc07 chained buckets keyed by
 // (key * 0x9e3779b1) % 0xc07.
@@ -60,7 +80,7 @@ class TripNodeHashMap {
 public:
     TripNodeHashMap();
     ~TripNodeHashMap();
-    TripNode* GetNode(std::uint32_t key);   // creates a zeroed node (inQueue = closed = 0) when missing
+    TripNode* GetNode(std::uint64_t key);   // creates a zeroed node (inQueue = closed = 0) when missing
     void Clear();                            // zero every block and bucket, restart at the first block
     // all live nodes, bucket order (the original walks the bucket array and chains)
     template <class F> void ForEachBucketNode(F f) const {
@@ -102,7 +122,7 @@ private:
     std::uint32_t capacity_ = 0;   // +0x1c
 };
 
-struct RouteData { std::uint8_t x = 0, z = 0, travelType = 0; };
+struct RouteData { std::uint16_t x = 0, z = 0; std::uint8_t travelType = 0; };
 
 // What the path finder needs from the traffic simulator / city (SL::spCity, the traffic simulator at +0x10).
 class IPathFinderHost {

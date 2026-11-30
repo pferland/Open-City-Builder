@@ -1019,10 +1019,11 @@ void cSTETerrain::DetermineTextureFamilyMembersForGridCells() {
     ITerrainHost* host = TerrainHost();
     const std::vector<std::uint32_t>& gridSizes = Statics().textureRandomizationGridSize;
     if (!host || gridSizes.empty()) return;      // no exemplar: the original would divide by zero
+    constexpr std::uint32_t span = 0x401u;
     for (std::size_t zoom = 0; zoom < 5; ++zoom) {
         const std::uint32_t gridSize = zoom < gridSizes.size() ? gridSizes[zoom] : gridSizes.front();
         if (gridSize == 0) continue;
-        const std::int32_t rows = static_cast<std::int32_t>(0x101 / gridSize);
+        const std::int32_t rows = static_cast<std::int32_t>(span / gridSize);
         const std::int32_t columns = rows + 1;
         TextureGridCellCountX()[zoom] = columns;
         std::vector<std::uint16_t>& family = TextureFamilyMemberSlot()[zoom];

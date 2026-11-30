@@ -57,12 +57,12 @@ bool cSC4TrafficSimulator::GetWaterRoute(int x0, int z0, int x1, int z1, std::ve
 // ---- lookups ----------------------------------------------------------------------------------------------------------------
 
 cSC4TrafficSimulator::FerryTerminal* cSC4TrafficSimulator::FerryByDeparture(int x, int z) {
-    auto it = ferryDepartures_.find(std::uint16_t(((x & 0xff) << 8) | (z & 0xff)));
+    auto it = ferryDepartures_.find(PackTrafficCellKey(x, z));
     return it == ferryDepartures_.end() ? nullptr : &*it->second;
 }
 
 cSC4TrafficSimulator::FerryTerminal* cSC4TrafficSimulator::FerryByArrival(int x, int z) {
-    auto it = ferryArrivals_.find(std::uint16_t(((x & 0xff) << 8) | (z & 0xff)));
+    auto it = ferryArrivals_.find(PackTrafficCellKey(x, z));
     return it == ferryArrivals_.end() ? nullptr : &*it->second;
 }
 
@@ -89,8 +89,8 @@ void cSC4TrafficSimulator::DoFerryTerminalActivated(ITrafficLot* lot) {
     terminal.travelTypes = kTravelTypesSupportedByFerryType[type];
     int lx = 0, lz = 0;
     lot->Location(lx, lz);
-    terminal.lotX = std::uint8_t(lx);
-    terminal.lotZ = std::uint8_t(lz);
+    terminal.lotX = std::uint16_t(lx);
+    terminal.lotZ = std::uint16_t(lz);
     SC4RectInt32 rect;
     lot->OccupiedRect(rect);
     std::vector<ITrafficHost::PropCell> props;
@@ -99,22 +99,22 @@ void cSC4TrafficSimulator::DoFerryTerminalActivated(ITrafficLot* lot) {
     for (const ITrafficHost::PropCell& prop : props) {   // later props of a kind overwrite earlier ones
         if (prop.type == kFerryArrivalPropType) {
             arrival = true;
-            terminal.arrivalX = std::uint8_t(prop.x);
-            terminal.arrivalZ = std::uint8_t(prop.z);
+            terminal.arrivalX = std::uint16_t(prop.x);
+            terminal.arrivalZ = std::uint16_t(prop.z);
         } else if (prop.type == kFerryWaterPropType) {
             for (int d = 0; d < 4; ++d) {   // the first side whose neighbour is outside the lot and under water
                 const int nx = prop.x + kStepX[d], nz = prop.z + kStepZ[d];
                 if (!InRect(rect, nx, nz) && host_->CellHasWater(nx, nz)) {
-                    terminal.waterX = std::uint8_t(nx);
-                    terminal.waterZ = std::uint8_t(nz);
+                    terminal.waterX = std::uint16_t(nx);
+                    terminal.waterZ = std::uint16_t(nz);
                     water = true;
                     break;
                 }
             }
         } else if (prop.type == kFerryDeparturePropType) {
             departure = true;
-            terminal.departureX = std::uint8_t(prop.x);
-            terminal.departureZ = std::uint8_t(prop.z);
+            terminal.departureX = std::uint16_t(prop.x);
+            terminal.departureZ = std::uint16_t(prop.z);
         }
     }
     if (FerryDebug())
@@ -140,10 +140,13 @@ void cSC4TrafficSimulator::RemoveFerryTerminal(const SC4RectInt32& lotRect) {
                            [&](const FerryTerminal& t) { return InRect(lotRect, t.lotX, t.lotZ); });
     if (it == ferryTerminals_.end()) return;
     if (--ferryTerminalCount_[it->type] < 0) ferryTerminalCount_[it->type] = 0;
-    const std::uint16_t key = it->DepartureKey();
-    for (const FerryTerminalLink& link : it->links)
-        if (FerryTerminal* other = FerryByDeparture(link.key >> 8, link.key & 0xff))
+    const std::uint32_t key = it->DepartureKey();
+    for (const FerryTerminalLink& link : it->links) {
+        int ox = 0, oz = 0;
+        UnpackTrafficCellKey(link.key, ox, oz);
+        if (FerryTerminal* other = FerryByDeparture(ox, oz))
             other->links.remove_if([&](const FerryTerminalLink& back) { return back.key == key; });
+    }
     if (cycleState_ == 19 && ferryPassValid_) {   // the pass moves on past it
         if (ferryPass_ == it) ++ferryPass_;
         if (ferryPassOther_ == it) ++ferryPassOther_;
@@ -157,7 +160,7 @@ void cSC4TrafficSimulator::RemoveFerryTerminal(const SC4RectInt32& lotRect) {
 // ---- §4.9.3 routing ---------------------------------------------------------------------------------------------------------
 
 void cSC4TrafficSimulator::RouteAndLinkTerminals(FerryTerminal& a, FerryTerminal& b) {
-    const std::uint16_t keyB = b.DepartureKey(), keyA = a.DepartureKey();
+    const std::uint32_t keyB = b.DepartureKey(), keyA = a.DepartureKey();
     auto linkAB = std::find_if(a.links.begin(), a.links.end(), [&](const FerryTerminalLink& l) { return l.key == keyB; });
     auto linkBA = std::find_if(b.links.begin(), b.links.end(), [&](const FerryTerminalLink& l) { return l.key == keyA; });
     std::vector<std::uint8_t> routeAB, routeBA;
@@ -384,12 +387,14 @@ void cSC4TrafficSimulator::GetAllFerryRoutes(std::list<std::vector<std::uint8_t>
 
 void cSC4TrafficSimulator::GetFerryRoutesInUse(std::list<FerryRouteInfo>& out) const {
     out.clear();
-    std::vector<std::uint16_t> visited;
+    std::vector<std::uint32_t> visited;
     for (const FerryTerminal& a : ferryTerminals_) {
         for (const FerryTerminalLink& l : a.links) {
             if (l.lastA == 0 && l.lastB == 0) continue;
             if (std::find(visited.begin(), visited.end(), l.key) != visited.end()) continue;
-            const FerryTerminal* b = FerryTerminalByDeparture(l.key >> 8, l.key & 0xff);
+            int bx = 0, bz = 0;
+            UnpackTrafficCellKey(l.key, bx, bz);
+            const FerryTerminal* b = FerryTerminalByDeparture(bx, bz);
             FerryRouteInfo info;
             info.lotAX = a.lotX; info.lotAZ = a.lotZ;
             if (b) { info.lotBX = b->lotX; info.lotBZ = b->lotZ; }
@@ -427,24 +432,39 @@ void cSC4TrafficSimulator::GetFerryRoutesInUse(std::list<FerryRouteInfo>& out) c
 void cSC4TrafficSimulator::WriteFerryTerminals(cIGZOStream& stream, std::uint32_t version) const {
     if (version > 0x26) stream.SetUint32(ferryRiderTotal_);
     if (version < 0x1e) return;
+    const bool wide = version >= 0x2a;
     stream.SetUint32(std::uint32_t(ferryTerminals_.size()));
     for (const FerryTerminal& t : ferryTerminals_) {
         if (version < 0x20) stream.SetUint16(0);
-        for (std::uint8_t b : {t.departureX, t.departureZ, t.arrivalX, t.arrivalZ, t.waterX, t.waterZ}) stream.SetUint8(b);
+        for (std::uint16_t v : {t.departureX, t.departureZ, t.arrivalX, t.arrivalZ, t.waterX, t.waterZ}) {
+            if (wide) stream.SetUint16(v);
+            else stream.SetUint8(std::uint8_t(v));
+        }
         stream.SetUint8(t.type);
         stream.SetUint16(t.travelTypes);
         stream.SetUint16(t.ridersLast);
         stream.SetUint16(t.ridersCurrent);
         if (version >= 0x26) {
-            stream.SetUint8(t.lotX);
-            stream.SetUint8(t.lotZ);
+            if (wide) {
+                stream.SetUint16(t.lotX);
+                stream.SetUint16(t.lotZ);
+            } else {
+                stream.SetUint8(std::uint8_t(t.lotX));
+                stream.SetUint8(std::uint8_t(t.lotZ));
+            }
         }
         stream.SetUint32(std::uint32_t(t.links.size()));
         for (const FerryTerminalLink& l : t.links) {
             stream.SetFloat32(l.cost);
             stream.SetSint16(l.arrivalX);
             stream.SetSint16(l.arrivalZ);
-            stream.SetUint16(l.key);
+            if (wide) {
+                stream.SetUint32(l.key);
+            } else {
+                int lx = 0, lz = 0;
+                UnpackTrafficCellKey(l.key, lx, lz);
+                stream.SetUint16(std::uint16_t((lx << 8) | (lz & 0xff)));
+            }
             stream.SetUint32(std::uint32_t(l.route.size()));
             if (!l.route.empty()) stream.SetVoid(l.route.data(), std::uint32_t(l.route.size()));
             if (version >= 0x24) {   // the original's order: last A, last B, current A, current B

@@ -147,13 +147,17 @@ void cSTETerrainView3D::ReadTuningParameters() {                                
 
 void cSTETerrainView3D::InitializeCityEdgeLayerHeights() {                                         // 0x10074e354
     Shared& s = S();
+    const std::uint32_t targetCount = std::max<std::uint32_t>(0x101u, std::max(s.vertexCountX, s.vertexCountZ));
+    for (int layer = 0; layer < 2; ++layer) s.cityEdgeLayerHeights[layer].assign(targetCount, 0.0f);
     if (!s.host) return;
     for (int layer = 0; layer < 2; ++layer) {
         std::shared_ptr<IPixelBuffer> buf = s.host->GetBuffer(kDisplacementMapInstanceId[layer], 2);
         if (!buf) continue;
+        const int bufWidth = std::max(1, buf->Width());
         float mean = layer < static_cast<int>(s.meanCityEdgeLayerHeights.size()) ? s.meanCityEdgeLayerHeights[layer] : 0.0f;
-        for (int i = 0; i < 0x101; ++i)
-            s.cityEdgeLayerHeights[layer][i] = (static_cast<float>(buf->Pixel(i, 0) & 0xff) - 127.0f) * 0.5f + mean;
+        for (std::uint32_t i = 0; i < targetCount; ++i)
+            s.cityEdgeLayerHeights[layer][i] =
+                (static_cast<float>(buf->Pixel(static_cast<int>(i % static_cast<std::uint32_t>(bufWidth)), 0) & 0xff) - 127.0f) * 0.5f + mean;
     }
 }
 
@@ -176,6 +180,9 @@ void cSTETerrainView3D::SetTerrainSize(std::uint32_t cellsX, std::uint32_t cells
     s.numVertices = s.vertexCountZ * s.vertexCountX;
     s.citySizeX = static_cast<float>(cellsX) * 16.0f;
     s.citySizeZ = static_cast<float>(cellsZ) * 16.0f;
+    const std::uint32_t edgeCount = std::max<std::uint32_t>(0x101u, std::max(s.vertexCountX, s.vertexCountZ));
+    for (int layer = 0; layer < 2; ++layer) s.cityEdgeLayerHeights[layer].resize(edgeCount, 0.0f);
+    if (s.host) InitializeCityEdgeLayerHeights();
     // The four city-edge strips walk the border: top (z = max), right, bottom, left.
     s.vertStart[0] = static_cast<int>(cellsZ * s.vertexCountX);
     s.vertStart[1] = static_cast<int>(s.numVertices) - 1;
@@ -1075,6 +1082,7 @@ void cSTETerrainView3D::RemoveCellLevelling(int x, int z) {                     
 // Picking
 // ===============================================================================================================
 bool cSTETerrainView3D::Pick(const float origin[3], const float dir[3], float* outT, bool includeWater) {   // 0x10074da8e (and 0x10074da7c)
+    if (!terrain_ || terrain_->Vertices().empty()) return false;
     Shared& s = S();
     const float boxMin[3] = {0.0f, -32768.0f, 0.0f}, boxMax[3] = {s.citySizeX, 32768.0f, s.citySizeZ};   // ptCityBoundingBoxMin @0x100a29ee0
     float entry[3] = {origin[0], origin[1], origin[2]};

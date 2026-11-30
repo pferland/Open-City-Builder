@@ -1343,8 +1343,8 @@ void cSC4ConstructionOccupant::CreateLotTexture() {
             LotBaseTextureSpecification spec;
             const std::uint32_t frame = random ? random->RandomUint32Uniform(4) : 0;
             spec.textureId = 0xa990c100u + frame * 0x100u;
-            spec.cellX = static_cast<std::uint8_t>(x);
-            spec.cellZ = static_cast<std::uint8_t>(z);
+            spec.cellX = static_cast<std::uint16_t>(x);
+            spec.cellZ = static_cast<std::uint16_t>(z);
             spec.rotation = 0;
             spec.flip = 0;
             spec.red = 0xff;

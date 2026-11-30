@@ -75,6 +75,8 @@ public:
     bool GZPaint() override;                          // @ 0x1003b4a34
 
     void SetOffset(const cRZPoint& offset) { offset_ = offset; }         // @ 0x1003b4798
+    void SetZoom(float zoom) { zoom_ = zoom < 0.02f ? 0.02f : (zoom > 1.0f ? 1.0f : zoom); }
+    float Zoom() const { return zoom_; }
     void SetCloudArea(float left, float top, float right, float bottom);  // @ 0x1003b47a8
     void InitCloud(cCloud& cloud);                    // @ 0x1003b48ec
     void SetDriftVector(float dx, float dy);          // @ 0x1003b49dc
@@ -93,6 +95,7 @@ private:
     std::list<cCloud> clouds_;                  // +0x190
     IRegionCloudTexture* textures_[kRegionCloudsTextureCount] = {};   // +0x1a8
     cRZRandom random_{0xffffffffu};             // +0x1c8
+    float zoom_ = 1.0f;
 };
 
 }  // namespace sc4

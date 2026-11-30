@@ -2106,6 +2106,13 @@ int RunScenario(const std::string& path) {
             auto* screen = gAppWindow ? dynamic_cast<sc4::cSC4WinRegionScreen*>(gAppWindow->CurrentScreen()) : nullptr;
             const bool loaded = screen && screen->LoadRegion(cRZString(want.c_str()));
             std::printf("open-region %s: %s\n", want.c_str(), loaded ? "loaded" : (!screen ? "no region screen" : "not loaded"));
+        } else if (command == "import-region-bitmap") {   // import-region-bitmap PATH: runs Ctrl+Alt+Shift+R MakeWholeRegion on the active region
+            std::string path; std::getline(words >> std::ws, path);
+            auto* screen = gAppWindow ? dynamic_cast<sc4::cSC4WinRegionScreen*>(gAppWindow->CurrentScreen()) : nullptr;
+            if (!path.empty()) setenv("SC4_HEIGHTFIELD_PATH", path.c_str(), 1);
+            if (screen) screen->MakeWholeRegion();
+            unsetenv("SC4_HEIGHTFIELD_PATH");
+            std::printf("import-region-bitmap %s: %s\n", path.c_str(), screen ? "ran" : "no region screen");
         } else if (command == "open-city") {   // open-city NAME | @X,Z: enters a region city the way the region screen's launch does (no input)
             std::string want; std::getline(words >> std::ws, want);   // the rest of the line (names have spaces)
             auto lower = [](std::string t) { for (char& c : t) c = char(std::tolower(static_cast<unsigned char>(c))); return t; };

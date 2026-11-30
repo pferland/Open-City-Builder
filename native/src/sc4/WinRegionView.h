@@ -186,6 +186,10 @@ static_assert(sizeof(cSC4RegionViewCity) == kRegionViewCitySize, "cSC4RegionView
 class ITiledScrollingCanvasSource : public cIGZUnknown {
 public:
     virtual void RenderTile(cIGZBuffer* buffer, int x, int y) = 0;                // vslot 0x18 (canvas::Render 0x10075acbc)
+    virtual void RenderTileAtScale(cIGZBuffer* buffer, int worldX, int worldY, int lod) {
+        (void)lod;
+        RenderTile(buffer, worldX, worldY);
+    }
 };
 
 class ITiledScrollingCanvas : public cIGZUnknown {
@@ -196,6 +200,8 @@ public:
     virtual void ScrollTo(int x, int y) = 0;                                      // @ 0x10075a8fa
     virtual void InvalidateRect(const cRZRect& rect) = 0;                         // @ 0x10075ab9e
     virtual void InvalidateAllTiles() = 0;    // the +8 dirty-byte loop over +0x18..+0x20, inlined at 0x10075bb1a
+    virtual void SetZoom(float zoom) { (void)zoom; }
+    virtual float Zoom() const { return 1.0f; }
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -259,6 +265,7 @@ public:
     bool is_point_transparent(int x, int y) const override;        // @ 0x10075e6ac
 
     void RenderTile(cIGZBuffer* buffer, int x, int y) override;    // @ 0x10075bb66 (+0x10075d57a thunk)
+    void RenderTileAtScale(cIGZBuffer* buffer, int worldX, int worldY, int lod) override;
 
     void ClearCities();                                            // @ 0x10075b5c6
     void InvalidateRegion(cSC4RegionViewCity& city);               // @ 0x10075b6b0
@@ -268,6 +275,8 @@ public:
     void AddCity(cSC4RegionViewCity* city);                        // @ 0x10075d58c
     void UpdateCity(cSC4RegionViewCity* city);                     // @ 0x10075d5e6
     void SetScrollPos(int x, int y);                               // @ 0x10075d9dc
+    void SetZoom(float zoom);
+    float Zoom() const { return zoom_; }
     void GetRegionScreenRect(const cSC4RegionViewCity& city, cRZRect& out) const;   // @ 0x10075dae2
     cSC4RegionViewCity* GetCityAtPoint(int x, int y);              // @ 0x10075db8a
     void ClearSelection();                                         // @ 0x10075dce8
@@ -338,6 +347,7 @@ private:
     bool tutorialArrow_ = false;                // +0x1ae
     std::uint8_t pad1af_ = 0;                   // +0x1af
     int mapMode_ = 0;                           // +0x1b0
+    float zoom_ = 1.0f;
     std::vector<cRZAutoRefCount<cIGZBuffer>> iconBuffers_;   // +0x1b8
 
     // RenderTile's per-city work (the original keeps it in the city record: +0x2c the work buffer, +0x34 its "prepared"
@@ -353,9 +363,16 @@ private:
         std::vector<std::uint32_t> pixels;   // 0xAARRGGBB, colours premultiplied as the original treats them
         struct Run { int y, x0, x1; bool opaque; };
         std::vector<Run> runs;
+        struct MipLevel {
+            int width = 0, height = 0;
+            std::vector<std::uint32_t> pixels;
+            std::vector<Run> runs;
+        };
+        mutable std::vector<MipLevel> mips;
     };
     std::map<const cSC4RegionViewCity*, PreparedCity> prepared_;
     const PreparedCity& Prepare(const cSC4RegionViewCity& city);
+    const PreparedCity::MipLevel& EnsureMip(const PreparedCity& base, int lod);
     void DrawCityLabel(cIGZBuffer* buffer, const cSC4RegionViewCity& city, int left, int top);
 };
 

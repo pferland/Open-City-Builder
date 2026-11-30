@@ -113,16 +113,17 @@ int main() {
 
     // --- layout and construction -------------------------------------------------------------
     auto* object = NewObject();
-    // The original object is 0xe8 bytes with the effect name at +0xb0; the port's prop base carries the original's
-    // cIGZMessageTarget2 and cISC4PropOccupant views as C++ bases: two vptrs, 16 more bytes ahead of the members.
+    // The original object is 0xe8 bytes with the effect name at +0xb0; the port's prop base adds 16 bytes for the
+    // prop's two interface vptrs, plus 8 bytes for cSC4Occupant::bbox16_[4] (16-bit world-cell bounds).
     constexpr std::size_t kTargetView = 16;
+    constexpr std::size_t kWideBBox = sizeof(std::uint16_t[4]);
 #if defined(_LIBCPP_VERSION)   // the game's library: the size holds with libc++'s 24-byte std::string
-    CHECK(sizeof(cSC4PropOccupantVisualEffect) == 0xe8 + kTargetView);
+    CHECK(sizeof(cSC4PropOccupantVisualEffect) == 0xe8 + kTargetView + kWideBBox);
 #endif
     CHECK(object->GetGZCLSID() == 0x2977aa49);
     CHECK(object->AsOccupant() == static_cast<cISC4Occupant*>(object->AsPropOccupant()));
     CHECK(reinterpret_cast<const char*>(object->AsPropOccupant()) - reinterpret_cast<const char*>(object) == 0x08);
-    CHECK(reinterpret_cast<const char*>(&object->EffectName()) - reinterpret_cast<const char*>(object) == 0xb0 + kTargetView);
+    CHECK(reinterpret_cast<const char*>(&object->EffectName()) - reinterpret_cast<const char*>(object) == 0xb0 + kTargetView + kWideBBox);
     CHECK(object->Effect() == nullptr && !object->EffectActive() && object->DefaultTransition());
     CHECK(object->EffectName().Strlen() == 0 && object->EffectType() == 0);
     CHECK(object->NameVariantCount() == 0 && object->TypeVariantCount() == 0);

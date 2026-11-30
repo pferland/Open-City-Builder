@@ -70,8 +70,8 @@ public:
     bool Dirty() const { return dirty_; }
 
 private:
-    struct WaterNode {                     // 0x1c bytes
-        std::uint16_t key = 0;             // +0x00 x << 8 | z
+    struct WaterNode {                     // 0x1c+ bytes
+        std::uint32_t key = 0;             // (x << 16) | z
         WaterNode* parent = nullptr;       // +0x04
         float cost = 0.0f;                 // +0x08 from the start
         float estimate = 0.0f;             // +0x0c cost + distance to the end
@@ -86,7 +86,7 @@ private:
         static constexpr std::size_t kBlockNodes = 0x1c000 / 0x1c;
         WaterNodeHashMap();
         void Clear();
-        WaterNode* GetNode(std::uint16_t key);
+        WaterNode* GetNode(std::uint32_t key);
     private:
         WaterNode* buckets_[kBuckets] = {};
         std::vector<std::vector<WaterNode>> blocks_;   // +0x301c

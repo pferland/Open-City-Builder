@@ -33,8 +33,8 @@ void cSC4WaterPathFinder::WaterNodeHashMap::Clear() {
     for (auto& b : buckets_) b = nullptr;
 }
 
-cSC4WaterPathFinder::WaterNode* cSC4WaterPathFinder::WaterNodeHashMap::GetNode(std::uint16_t key) {
-    const std::uint32_t bucket = (static_cast<std::uint32_t>(key) * 0x9e3779b1u) % kBuckets;
+cSC4WaterPathFinder::WaterNode* cSC4WaterPathFinder::WaterNodeHashMap::GetNode(std::uint32_t key) {
+    const std::uint32_t bucket = (key * 0x9e3779b1u) % kBuckets;
     for (WaterNode* n = buckets_[bucket]; n; n = n->nextInBucket)
         if (n->key == key) return n;
     if (blockUsed_ == kBlockNodes) {               // the block is full: the next one (made the first time it is needed)
@@ -227,7 +227,7 @@ bool cSC4WaterPathFinder::FindPath(int x0, int z0, int x1, int z1, std::int32_t&
 
     open_ = nullptr;
     nodes_.Clear();
-    WaterNode* start = nodes_.GetNode(static_cast<std::uint16_t>((x0 << 8) | (z0 & 0xff)));
+    WaterNode* start = nodes_.GetNode(static_cast<std::uint32_t>((x0 << 16) | (z0 & 0xffff)));
     start->cost = 0.0f;
     start->estimate = std::sqrt(static_cast<float>((x0 - x1) * (x0 - x1) + (z0 - z1) * (z0 - z1)));
     start->parent = nullptr;
@@ -237,8 +237,8 @@ bool cSC4WaterPathFinder::FindPath(int x0, int z0, int x1, int z1, std::int32_t&
         WaterNode* node = open_;
         if (!node) return false;
         open_ = node->nextOpen;
-        const int nx = node->key >> 8;
-        const int nz = node->key & 0xff;
+        const int nx = static_cast<int>(node->key >> 16);
+        const int nz = static_cast<int>(node->key & 0xffff);
         if (x1 == nx && z1 == nz) {
             if (forward) MakeFinishedPath(node, *forward, cellCount, false);
             if (backward) MakeFinishedPath(node, *backward, cellCount, true);
@@ -251,7 +251,7 @@ bool cSC4WaterPathFinder::FindPath(int x0, int z0, int x1, int z1, std::int32_t&
             if (static_cast<std::size_t>(cx) >= depth.size() || static_cast<std::size_t>(cz) >= depth[static_cast<std::size_t>(cx)].size()) continue;
             const std::uint8_t d = depth[static_cast<std::size_t>(cx)][static_cast<std::size_t>(cz)];
             if (d == 0 && !(x1 == cx && z1 == cz)) continue;
-            const auto key = static_cast<std::uint16_t>((cx << 8) | (cz & 0xff));
+            const auto key = static_cast<std::uint32_t>((cx << 16) | (cz & 0xffff));
             if (node->parent && key == node->parent->key) continue;
             const float cost = node->cost + kStepCost + (kMaxWaterDepth - static_cast<float>(d) * kDepthStep) * kCostPerDepthMeter;
             WaterNode* next = nodes_.GetNode(key);
@@ -297,13 +297,21 @@ void cSC4WaterPathFinder::MakeFinishedPath(WaterNode* end, std::vector<std::uint
         std::size_t i = n;
         for (WaterNode* w = end; w; w = w->parent) cells[--i] = w;
     }
-    const std::uint16_t first = cells[0]->key;
-    out.push_back(0);
-    out.push_back(static_cast<std::uint8_t>(first >> 8));
-    out.push_back(static_cast<std::uint8_t>(first));
+    const std::uint32_t first = cells[0]->key;
+    unsigned px = first >> 16, pz = first & 0xffff;
+    const bool wide = px > 0xff || pz > 0xff;
+    out.push_back(wide ? 0x80 : 0);
+    if (wide) {
+        out.push_back(static_cast<std::uint8_t>(px & 0xff));
+        out.push_back(static_cast<std::uint8_t>(px >> 8));
+        out.push_back(static_cast<std::uint8_t>(pz & 0xff));
+        out.push_back(static_cast<std::uint8_t>(pz >> 8));
+    } else {
+        out.push_back(static_cast<std::uint8_t>(px));
+        out.push_back(static_cast<std::uint8_t>(pz));
+    }
     std::uint8_t packed[256] = {};
     std::uint8_t count = 0;
-    unsigned px = first >> 8, pz = first & 0xff;
     auto flush = [&] {
         out.push_back(0x40);
         out.push_back(count);
@@ -312,7 +320,7 @@ void cSC4WaterPathFinder::MakeFinishedPath(WaterNode* end, std::vector<std::uint
         count = 0;
     };
     for (std::size_t i = 1; i < n; ++i) {
-        const unsigned cx = cells[i]->key >> 8, cz = cells[i]->key & 0xff;
+        const unsigned cx = cells[i]->key >> 16, cz = cells[i]->key & 0xffff;
         std::uint8_t dir;
         if (cx == px) {
             const auto dz = static_cast<std::uint16_t>(cz - pz);

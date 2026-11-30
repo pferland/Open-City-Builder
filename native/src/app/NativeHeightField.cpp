@@ -86,6 +86,10 @@ void InstallLoadHeightFieldHost(cSC4App* app) {
 // cSC4WinRegionScreen::MakeWholeRegion's dialog (i386 0x001a3f6e..0x001a4040): private buffer, centered over the main window,
 // its place restored and saved by the location saver, run modally; the chosen file's full path.
 bool RunLoadHeightFieldDialog(cRZString& path) {
+    if (const char* env = std::getenv("SC4_HEIGHTFIELD_PATH"); env && *env) {
+        path = cRZString(env);
+        return true;
+    }
     WinMgr* manager = ActiveWinMgr();
     if (!manager) return false;
     auto* dialog = new sc4::cSC4WinLoadHeightField(manager);

@@ -61,9 +61,18 @@ bool ReadRoute(const std::vector<std::uint8_t>& route, std::vector<RouteRecord>&
     if (route.size() < 3) return false;
     struct Step { int x, z, type; bool unit; int dir; bool flag; };
     std::vector<Step> steps;
-    int x = route[1], z = route[2];
+    const bool wide = (route[0] & 0x80) != 0;
+    std::size_t i = 1;
+    auto readCoord = [&]() -> int {
+        const int lo = i < route.size() ? route[i++] : 0;
+        if (!wide) return lo;
+        const int hi = i < route.size() ? route[i++] : 0;
+        return static_cast<int>(static_cast<std::int16_t>(lo | (hi << 8)));
+    };
+    if (wide && route.size() < 5) return false;
+    int x = readCoord();
+    int z = readCoord();
     steps.push_back({x, z, route[0] & 0x3f, false, -1, false});
-    std::size_t i = 3;
     while (i < route.size()) {
         const std::uint8_t token = route[i];
         if (token & 0x40) {
@@ -79,11 +88,12 @@ bool ReadRoute(const std::vector<std::uint8_t>& route, std::vector<RouteRecord>&
             }
             i += 2 + bytes;
         } else {
-            if (i + 2 >= route.size()) break;
-            x = route[i + 1];
-            z = route[i + 2];
+            const std::size_t coordBytes = wide ? 4 : 2;
+            if (i + coordBytes >= route.size()) break;
+            ++i;
+            x = readCoord();
+            z = readCoord();
             steps.push_back({x, z, token & 0x3f, false, -1, (token & 0x80) != 0});
-            i += 3;
         }
     }
     out.resize(steps.size());
@@ -524,24 +534,27 @@ bool SwitchFloatProperty(const cISCPropertyHolder* holder, std::uint32_t id, flo
 }
 }  // namespace
 
-// Both grids cover the fixed 256 x 256 cells of the connection table, packed (x << 8) | z; they exist once a switch does.
+// Both grids cover the city cells (at least 256 x 256); they exist once a switch does.
 std::uint32_t cSC4TrafficSimulator::SwitchIdAt(int x, int z) const {
-    if (!(unsigned(x) < 256u && unsigned(z) < 256u) || switchIds_.empty()) return 0;
-    return switchIds_[(std::size_t(x) << 8) | std::size_t(z)];
+    if (!(unsigned(x) < unsigned(GridCellsX()) && unsigned(z) < unsigned(GridCellsZ())) || switchIds_.empty()) return 0;
+    const std::size_t idx = CellIndex(x, z);
+    return idx < switchIds_.size() ? switchIds_[idx] : 0;
 }
 
 void cSC4TrafficSimulator::SetSwitchIdAt(int x, int z, std::uint32_t id) {
-    if (!(unsigned(x) < 256u && unsigned(z) < 256u)) return;
-    if (switchIds_.empty()) {
-        switchIds_.assign(0x10000, 0);
-        switchModes_.assign(0x10000, 0);
+    if (!(unsigned(x) < unsigned(GridCellsX()) && unsigned(z) < unsigned(GridCellsZ()))) return;
+    const std::size_t gridSize = static_cast<std::size_t>(GridCellsX()) * static_cast<std::size_t>(GridCellsZ());
+    if (switchIds_.size() < gridSize) {
+        switchIds_.assign(gridSize, 0);
+        switchModes_.assign(gridSize, 0);
     }
-    switchIds_[(std::size_t(x) << 8) | std::size_t(z)] = id;
+    switchIds_[CellIndex(x, z)] = id;
 }
 
 std::uint8_t cSC4TrafficSimulator::SwitchModeMaskAt(int x, int z) const {
-    if (!(unsigned(x) < 256u && unsigned(z) < 256u) || switchModes_.empty()) return 0;
-    return switchModes_[(std::size_t(x) << 8) | std::size_t(z)];
+    if (!(unsigned(x) < unsigned(GridCellsX()) && unsigned(z) < unsigned(GridCellsZ())) || switchModes_.empty()) return 0;
+    const std::size_t idx = CellIndex(x, z);
+    return idx < switchModes_.size() ? switchModes_[idx] : 0;
 }
 
 // §4.7.2: four bytes per rule: 0x82 = kind 1 (else 0), the side bits (bit 7 - i = the i-th side, turned by the lot's facing), from, to.
@@ -579,9 +592,10 @@ bool cSC4TrafficSimulator::ActivateTransitSwitch(ITrafficLot* lot) {
     if (bytes.size() % 4 != 0) return false;
     SC4RectInt32 rect;
     lot->OccupiedRect(rect);
-    if (switchIds_.empty()) {
-        switchIds_.assign(0x10000, 0);
-        switchModes_.assign(0x10000, 0);
+    const std::size_t gridSize = static_cast<std::size_t>(GridCellsX()) * static_cast<std::size_t>(GridCellsZ());
+    if (switchIds_.size() < gridSize) {
+        switchIds_.assign(gridSize, 0);
+        switchModes_.assign(gridSize, 0);
     }
     if (SwitchIdAt(rect.x0, rect.z0) != 0) DeactivateTransitSwitch(rect);   // port guard: activated twice
     TransitSwitch entry;
@@ -599,8 +613,8 @@ bool cSC4TrafficSimulator::ActivateTransitSwitch(ITrafficLot* lot) {
             accessX = rect.x0;
             accessZ = rect.z0;
         }
-        entry.accessX = std::uint8_t(accessX);
-        entry.accessZ = std::uint8_t(accessZ);
+        entry.accessX = std::uint16_t(accessX);
+        entry.accessZ = std::uint16_t(accessZ);
     }
     std::uint8_t modes = 0;
     for (const TransitSwitchRule& rule : entry.rules)
@@ -608,8 +622,9 @@ bool cSC4TrafficSimulator::ActivateTransitSwitch(ITrafficLot* lot) {
     const std::uint32_t id = nextSwitchId_++;
     for (int x = std::max(rect.x0, 0); x <= std::min(rect.x1, lastX_); ++x)
         for (int z = std::max(rect.z0, 0); z <= std::min(rect.z1, lastZ_); ++z) {
-            switchIds_[(std::size_t(x) << 8) | std::size_t(z)] = id;
-            switchModes_[(std::size_t(x) << 8) | std::size_t(z)] = modes;
+            const std::size_t idx = CellIndex(x, z);
+            switchIds_[idx] = id;
+            switchModes_[idx] = modes;
         }
     if (Debug()) {
         std::fprintf(stderr, "traffic: transit switch %u at (%d,%d)..(%d,%d) facing %d capacity %.0f time factor %.2f flags %02x modes %02x, %zu rules:", id, rect.x0,
@@ -629,8 +644,9 @@ bool cSC4TrafficSimulator::DeactivateTransitSwitch(const SC4RectInt32& rect) {
     transitSwitches_.erase(id);
     for (int x = std::max(rect.x0, 0); x <= std::min(rect.x1, lastX_); ++x)
         for (int z = std::max(rect.z0, 0); z <= std::min(rect.z1, lastZ_); ++z) {
-            switchIds_[(std::size_t(x) << 8) | std::size_t(z)] = 0;
-            switchModes_[(std::size_t(x) << 8) | std::size_t(z)] = 0;
+            const std::size_t idx = CellIndex(x, z);
+            switchIds_[idx] = 0;
+            switchModes_[idx] = 0;
         }
     return true;
 }
@@ -765,7 +781,7 @@ void cSC4TrafficSimulator::NetworkBookkeeping(cSC4NetworkOccupant* occupant, boo
     static_cast<const cSC4NetworkOccupant*>(occupant)->GetPosition(position);
     int x = 0, z = 0;
     host_->PositionToCell(position[0], position[2], x, z);
-    const std::uint16_t key = std::uint16_t(((x & 0xff) << 8) | (z & 0xff));
+    const std::uint32_t key = PackTrafficCellKey(x, z);
     auto roadChanged = [&](int t) {   // DoRoadChanged 0x007155D0
         BumpCellCount(t, inserted);
         SyncBudgetCounters();
@@ -790,7 +806,7 @@ void cSC4TrafficSimulator::NetworkBookkeeping(cSC4NetworkOccupant* occupant, boo
         if (!occupant->IsOfType(0) && !occupant->IsOfType(3)) {
             std::uint32_t ox = 0, oz = 0;
             occupant->GetOccupiedCell(ox, oz);
-            const std::uint16_t railKey = std::uint16_t(((ox & 0xff) << 8) | (oz & 0xff));
+            const std::uint32_t railKey = PackTrafficCellKey(int(ox), int(oz));
             if (inserted) healthyRail_.Insert(railKey), ++railPotholeTotal_;
             else {
                 if (!healthyRail_.Erase(railKey) && damagedRail_.Erase(railKey)) {
@@ -821,7 +837,7 @@ void cSC4TrafficSimulator::DoTunnelChanged(cSC4NetworkOccupant* portal, bool ins
     static_cast<const cSC4NetworkOccupant*>(portal)->GetPosition(position);   // vslot 0x148
     int x = 0, z = 0;
     host_->PositionToCell(position[0], position[2], x, z);
-    const std::uint16_t key = std::uint16_t((x << 8) | (z & 0xff));
+    const std::uint32_t key = PackTrafficCellKey(x, z);
     if (!inserted) {
         tunnels_.erase(key);
         return;
@@ -847,8 +863,8 @@ void cSC4TrafficSimulator::DoTunnelChanged(cSC4NetworkOccupant* portal, bool ins
     }
     if (type < 0) return;
     TunnelInfo record;
-    record.otherX = std::uint8_t(ox);
-    record.otherZ = std::uint8_t(oz);
+    record.otherX = std::uint16_t(ox);
+    record.otherZ = std::uint16_t(oz);
     for (int t = 1; t < 9; ++t) record.travelTypes = std::uint16_t(record.travelTypes | (1u << t));
     const float dx = position[0] - far[0], dy = position[1] - far[1], dz = position[2] - far[2];
     const float length = std::sqrt(dz * dz + dy * dy + dx * dx);
@@ -1610,7 +1626,7 @@ void cSC4TrafficSimulator::CreateMaps() {
         std::fprintf(stderr, "traffic: volume before maps: walk %.0f road %.0f rail %.0f subway %.0f el %.0f mono %.0f\n", sums[0], sums[1], sums[2], sums[3], sums[4], sums[5]);
     }
     auto usage = [&](int x, int z, int t, bool evening) -> std::uint16_t {
-        const auto it = edgeDensities_.find(EdgeDensityKey(x & 0xff, z & 0xff, t, evening));
+        const auto it = edgeDensities_.find(EdgeDensityKey(x, z, t, evening));
         return it == edgeDensities_.end() ? 0 : it->second.density;
     };
     auto cellValue = [&](int x, int z, bool evening) -> std::uint16_t {
@@ -2043,7 +2059,7 @@ void cSC4TrafficSimulator::ApplyRoute(const std::vector<std::uint8_t>& route, st
     float income = 0;
     float fees = 0;                 // what the switches on the route charge (toll booths)
     auto inCity = [&](int x, int z) { return unsigned(x) < unsigned(cellsX_) && unsigned(z) < unsigned(cellsZ_); };
-    auto sameCell = [](int linkX, int linkZ, int x, int z) { return std::uint8_t(linkX) == std::uint8_t(x) && std::uint8_t(linkZ) == std::uint8_t(z); };
+    auto sameCell = [](int linkX, int linkZ, int x, int z) { return linkX == x && linkZ == z; };
     auto countCrossing = [&](std::uint16_t& outbound, std::uint16_t& back, std::uint32_t qi) {   // u16 counters wrap
         if (mode != 1) outbound = std::uint16_t(outbound + qi);
         if (mode != 0) back = std::uint16_t(back + qi);

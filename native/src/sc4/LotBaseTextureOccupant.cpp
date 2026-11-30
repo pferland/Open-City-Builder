@@ -118,15 +118,27 @@ void cSC4LotBaseTextureOccupant::SetAllFlags(std::uint32_t flags) {   // @ 0x100
 }
 
 bool cSC4LotBaseTextureOccupant::Write(cIGZOStream& stream) const {   // @ 0x1000b3926
-    stream.SetUint16(kLotBaseTextureRecordVersion);
+    bool needsWide = false;
+    for (const LotBaseTextureSpecification& spec : specs_) {
+        if (spec.cellX > 0xff || spec.cellZ > 0xff) {
+            needsWide = true;
+            break;
+        }
+    }
+    stream.SetUint16(needsWide ? kLotBaseTextureWideRecordVersion : kLotBaseTextureRecordVersion);
     if (cSC4Occupant::Write(stream)) {
         stream << boundsMin_ << boundsMax_;
         stream.SetSint8(usage_);
         stream.SetUint32(static_cast<std::uint32_t>(specs_.size()));
         for (const LotBaseTextureSpecification& spec : specs_) {
             stream.SetUint32(spec.textureId);
-            stream.SetUint8(spec.cellX);
-            stream.SetUint8(spec.cellZ);
+            if (needsWide) {
+                stream.SetUint16(spec.cellX);
+                stream.SetUint16(spec.cellZ);
+            } else {
+                stream.SetUint8(static_cast<std::uint8_t>(spec.cellX));
+                stream.SetUint8(static_cast<std::uint8_t>(spec.cellZ));
+            }
             stream.SetUint8(spec.rotation);
             stream.SetUint8(spec.flip);
             stream.SetUint8(spec.red);
@@ -144,7 +156,7 @@ bool cSC4LotBaseTextureOccupant::Write(cIGZOStream& stream) const {   // @ 0x100
 bool cSC4LotBaseTextureOccupant::Read(cIGZIStream& stream) {   // @ 0x1000b3acc
     std::uint16_t version = 0;
     stream.GetUint16(version);
-    if (version != kLotBaseTextureRecordVersion) return false;
+    if (version != kLotBaseTextureRecordVersion && version != kLotBaseTextureWideRecordVersion) return false;
     if (cSC4Occupant::Read(stream)) {
         stream >> boundsMin_ >> boundsMax_;
         std::int8_t usage = 0;
@@ -155,8 +167,17 @@ bool cSC4LotBaseTextureOccupant::Read(cIGZIStream& stream) {   // @ 0x1000b3acc
         specs_.resize(count);
         for (LotBaseTextureSpecification& spec : specs_) {
             stream.GetUint32(spec.textureId);
-            stream.GetUint8(spec.cellX);
-            stream.GetUint8(spec.cellZ);
+            if (version == kLotBaseTextureWideRecordVersion) {
+                stream.GetUint16(spec.cellX);
+                stream.GetUint16(spec.cellZ);
+            } else {
+                std::uint8_t cx = 0;
+                std::uint8_t cz = 0;
+                stream.GetUint8(cx);
+                stream.GetUint8(cz);
+                spec.cellX = cx;
+                spec.cellZ = cz;
+            }
             stream.GetUint8(spec.rotation);
             stream.GetUint8(spec.flip);
             stream.GetUint8(spec.red);

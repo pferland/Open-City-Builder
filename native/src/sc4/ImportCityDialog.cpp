@@ -32,10 +32,20 @@ int AddImage(gz::cIGZWinTreeView* tree, std::uint32_t instance) {   // cSLBuffer
 void cSC4ImportCityDialog::GZOnAttach() {
     gz::cIGZWinTreeView* tree = CityTree(Window());
     if (!tree) return;
-    // The caption of the tile's size (1, 2 or 4 cells).
-    const std::uint32_t caption = width_ == 2 ? 0x2001 : width_ == 4 ? 0x2002 : width_ == 1 ? 0x2000 : 0;
-    if (caption != 0)
-        if (cIGZWin* label = Window()->GetChildWindowFromIDRecursive(caption)) label->SetFlag(1, true);
+    // The caption of the tile's size (1, 2, 4, 8 or 16 cells).
+    const std::uint32_t caption = width_ == 2 ? 0x2001 : width_ >= 4 ? 0x2002 : width_ == 1 ? 0x2000 : 0;
+    if (caption != 0) {
+        if (cIGZWin* label = Window()->GetChildWindowFromIDRecursive(caption)) {
+            label->SetFlag(1, true);
+            if (width_ >= 8) {
+                char text[64];
+                if (width_ == 8 && height_ == 8) std::snprintf(text, sizeof text, "XL City (8x8 — 512x512)");
+                else if (width_ == 16 && height_ == 16) std::snprintf(text, sizeof text, "Mega City (16x16 — 1024x1024)");
+                else std::snprintf(text, sizeof text, "Extended City (%dx%d — %dx%d)", width_, height_, width_ * 64, height_ * 64);
+                label->SetCaption(cRZString(text));
+            }
+        }
+    }
     const int folder = AddImage(tree, 0x1441624a), folderOpen = AddImage(tree, 0x1441624b), city = AddImage(tree, 0x1441624c);
     const int groupIcons[4] = {folder, folderOpen, folder, folderOpen};
     const int cityIcons[4] = {city, city, city, city};

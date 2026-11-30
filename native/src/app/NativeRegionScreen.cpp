@@ -14,6 +14,7 @@
 #include "sc4/AnimationTickManager.h"
 
 #include <algorithm>
+#include <list>
 #include <spawn.h>
 #include <string>
 #include <sys/wait.h>
@@ -37,12 +38,15 @@ extern char** environ;
 #include "sc4/App.h"
 #include "sc4/Nation.h"
 #include "sc4/RegionCityImages.h"
+#include "sc4/RegionGenerator.h"
+#include "sc4/RegionLayoutEditor.h"
 #include "sc4/RegionalCity.h"
 #include "sc4/SaveGame.h"
 #include "sc4/SC4UI.h"
 #include "sc4/ServiceLocator.h"
 #include "sc4/SCPropertyHelp.h"
 #include "sc4/Exemplar.h"
+#include "sc4/WinRegionBuilder.h"
 
 namespace native {
 
@@ -205,63 +209,171 @@ CityAdapter* CityAt(int x, int z) {
     return holder && holder->get() ? AdapterFor(holder->get()) : nullptr;
 }
 
-// ---- the region map's tiled canvas ----------------------------------------------------------------------------------------------
+// ---- the region map's tiled canvas (world-space LRU tile cache) ----------------------------------------------------------------
 class TiledCanvas final : public sc4::ITiledScrollingCanvas {
 public:
+    static constexpr std::size_t kMaxCachedTiles = 128;   // 128 * 256x256 * 4 B = 32 MB ceiling
+
     bool QueryInterface(std::uint32_t, void**) override { return false; }
     std::uint32_t AddRef() override { return ++refs_; }
     std::uint32_t Release() override { if (--refs_ == 0) { delete this; return 0; } return refs_; }
 
     bool Init(int width, int height, int tileWidth, int tileHeight, sc4::ITiledScrollingCanvasSource* source) override {
+        const bool sameLayout = (tileW_ == tileWidth && tileH_ == tileHeight && source_ == source);
         width_ = width; height_ = height; tileW_ = tileWidth; tileH_ = tileHeight; source_ = source;
-        cols_ = (width + tileWidth - 1) / tileWidth;
-        rows_ = (height + tileHeight - 1) / tileHeight;
-        tiles_.clear();
-        for (int i = 0; i < cols_ * rows_; ++i) tiles_.emplace_back(new Buffer(tileWidth, tileHeight, false), true);
-        dirty_ = true;
+        if (!sameLayout) {
+            lru_.clear();
+            index_.clear();
+        }
         return true;
     }
-    bool Shutdown() override { tiles_.clear(); cols_ = rows_ = 0; dirty_ = false; source_ = nullptr; return true; }
-    void ScrollTo(int, int) override { InvalidateAllTiles(); }
-    void InvalidateRect(const cRZRect& rect) override {
-        for (int r = 0; r < rows_; ++r)
-            for (int c = 0; c < cols_; ++c)
-                if (rect.left < (c + 1) * tileW_ && rect.right > c * tileW_ && rect.top < (r + 1) * tileH_ && rect.bottom > r * tileH_) {
-                    tiles_[std::size_t(r * cols_ + c)].second = true;
-                    dirty_ = true;
-                }
+    bool Shutdown() override {
+        lru_.clear();
+        index_.clear();
+        source_ = nullptr;
+        return true;
     }
-    void InvalidateAllTiles() override { for (auto& tile : tiles_) tile.second = true; dirty_ = true; }
+    void ScrollTo(int x, int y) override { scrollX_ = x; scrollY_ = y; }
+    void SetZoom(float zoom) override {
+        const float clamped = std::clamp(zoom, 0.02f, 1.0f);
+        if (std::fabs(zoom_ - clamped) < 1e-5f) return;
+        zoom_ = clamped;
+    }
+    float Zoom() const override { return zoom_; }
+    void InvalidateRect(const cRZRect& rect) override {
+        if (tileW_ <= 0 || tileH_ <= 0 || rect.left >= rect.right || rect.top >= rect.bottom) return;
+        for (auto& item : lru_) {
+            const int lodScale = 1 << item.first.lod;
+            const int worldW = tileW_ * lodScale;
+            const int worldH = tileH_ * lodScale;
+            const int tileLeft = item.first.tx * worldW;
+            const int tileTop = item.first.ty * worldH;
+            if (rect.left < tileLeft + worldW && tileLeft < rect.right &&
+                rect.top < tileTop + worldH && tileTop < rect.bottom) {
+                item.second.dirty = true;
+            }
+        }
+    }
+    void InvalidateAllTiles() override {
+        for (auto& item : lru_) item.second.dirty = true;
+    }
 
-    // Re-renders the dirty tiles and blits every tile onto the screen, every frame: the drifting clouds draw translucently
-    // over the map each frame, so the map under them must be fresh (blitting only after a change let the clouds stack
-    // up into solid white blocks). Returns false when there is nothing to draw.
+    // Re-renders dirty visible world tiles and blits them into viewport space every frame: drifting clouds composite
+    // translucently over the map each frame, while off-screen world tiles remain cached in LRU up to kMaxCachedTiles.
     bool Draw() {
-        if (!source_) return false;
-        dirty_ = false;
+        if (!source_ || width_ <= 0 || height_ <= 0 || tileW_ <= 0 || tileH_ <= 0) return false;
         gz::cIGZDrawContext* screen = static_cast<gz::cIGZDrawContext*>(g_services.graphics->Primary()->GetDrawContext());
-        for (int r = 0; r < rows_; ++r)
-            for (int c = 0; c < cols_; ++c) {
-                auto& tile = tiles_[std::size_t(r * cols_ + c)];
-                if (tile.second) {
-                    source_->RenderTile(tile.first->Pixels(), c * tileW_, r * tileH_);   // the CPU pixels: the cities are blended by hand
-                    tile.second = false;
+        const int lod = LodForZoom(zoom_);
+        const int lodScale = 1 << lod;
+        const int tileWorldW = tileW_ * lodScale;
+        const int tileWorldH = tileH_ * lodScale;
+        const bool unscaled = (lod == 0 && std::fabs(zoom_ - 1.0f) < 1e-4f);
+        const int worldVisW = unscaled ? width_ : static_cast<int>(std::ceil(static_cast<float>(width_) / zoom_)) + 1;
+        const int worldVisH = unscaled ? height_ : static_cast<int>(std::ceil(static_cast<float>(height_) / zoom_)) + 1;
+        const int tx0 = FloorDiv(scrollX_, tileWorldW);
+        const int tx1 = FloorDiv(scrollX_ + worldVisW - 1, tileWorldW);
+        const int ty0 = FloorDiv(scrollY_, tileWorldH);
+        const int ty1 = FloorDiv(scrollY_ + worldVisH - 1, tileWorldH);
+        const float relScale = zoom_ * static_cast<float>(lodScale);
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                TileEntry& tile = AcquireTile(tx, ty, lod);
+                const int worldTileX = tx * tileWorldW;
+                const int worldTileY = ty * tileWorldH;
+                if (tile.dirty) {
+                    if (lod == 0) source_->RenderTile(tile.buffer->Pixels(), worldTileX - scrollX_, worldTileY - scrollY_);
+                    else source_->RenderTileAtScale(tile.buffer->Pixels(), worldTileX, worldTileY, lod);
+                    tile.dirty = false;
                 }
+                if (unscaled) {
+                    const int screenTileX = worldTileX - scrollX_;
+                    const int screenTileY = worldTileY - scrollY_;
+                    const int sx0 = std::max(0, screenTileX);
+                    const int sy0 = std::max(0, screenTileY);
+                    const int sx1 = std::min(width_, screenTileX + tileW_);
+                    const int sy1 = std::min(height_, screenTileY + tileH_);
+                    if (sx0 >= sx1 || sy0 >= sy1) continue;
+                    const cRZRect from{sx0 - screenTileX, sy0 - screenTileY, sx1 - screenTileX, sy1 - screenTileY};
+                    const cRZRect to{sx0, sy0, sx1, sy1};
+                    screen->Resume();
+                    screen->Blt(tile.buffer->Pixels(), from, to);
+                    screen->Suspend();
+                    continue;
+                }
+                const float screenTileX = static_cast<float>(worldTileX - scrollX_) * zoom_;
+                const float screenTileY = static_cast<float>(worldTileY - scrollY_) * zoom_;
+                const int sx0 = std::max(0, static_cast<int>(std::floor(screenTileX)));
+                const int sy0 = std::max(0, static_cast<int>(std::floor(screenTileY)));
+                const int sx1 = std::min(width_, static_cast<int>(std::ceil(static_cast<float>(worldTileX + tileWorldW - scrollX_) * zoom_)));
+                const int sy1 = std::min(height_, static_cast<int>(std::ceil(static_cast<float>(worldTileY + tileWorldH - scrollY_) * zoom_)));
+                if (sx0 >= sx1 || sy0 >= sy1) continue;
                 screen->Resume();
-                const cRZRect from{0, 0, tileW_, tileH_}, to{c * tileW_, r * tileH_, (c + 1) * tileW_, (r + 1) * tileH_};
-                screen->Blt(tile.first->Pixels(), from, to);
+                screen->SetBlt(static_cast<gz::IDrawTargetBuffer*>(tile.buffer->Pixels()), screenTileX, screenTileY,
+                               relScale, relScale);
+                screen->ClearBltTiling();
+                screen->Fill(cRZRect{sx0, sy0, sx1, sy1});
+                screen->ClearBlt();
                 screen->Suspend();
             }
+        }
         return true;
     }
-    void MarkDirty() { dirty_ = true; }
+    void MarkDirty() { InvalidateAllTiles(); }
 
 private:
+    struct TileKey {
+        int tx = 0;
+        int ty = 0;
+        int lod = 0;
+        bool operator<(const TileKey& other) const {
+            if (lod != other.lod) return lod < other.lod;
+            return ty != other.ty ? ty < other.ty : tx < other.tx;
+        }
+    };
+    struct TileEntry {
+        std::unique_ptr<Buffer> buffer;
+        bool dirty = true;
+    };
+    using LruList = std::list<std::pair<TileKey, TileEntry>>;
+
+    static int LodForZoom(float zoom) {
+        if (zoom >= 0.9999f) return 0;
+        const int lod = static_cast<int>(std::floor(-std::log2(static_cast<double>(zoom))));
+        return std::clamp(lod, 0, 5);
+    }
+
+    static int FloorDiv(int a, int b) {
+        const int q = a / b;
+        const int r = a % b;
+        return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q;
+    }
+
+    TileEntry& AcquireTile(int tx, int ty, int lod) {
+        const TileKey key{tx, ty, lod};
+        auto it = index_.find(key);
+        if (it != index_.end()) {
+            lru_.splice(lru_.begin(), lru_, it->second);
+            return it->second->second;
+        }
+        std::unique_ptr<Buffer> recycled;
+        if (lru_.size() >= kMaxCachedTiles) {
+            auto backIt = std::prev(lru_.end());
+            recycled = std::move(backIt->second.buffer);
+            index_.erase(backIt->first);
+            lru_.pop_back();
+        }
+        if (!recycled) recycled = std::make_unique<Buffer>(tileW_, tileH_, false);
+        lru_.emplace_front(key, TileEntry{std::move(recycled), true});
+        index_[key] = lru_.begin();
+        return lru_.front().second;
+    }
+
     std::uint32_t refs_ = 0;
-    int width_ = 0, height_ = 0, tileW_ = 256, tileH_ = 256, cols_ = 0, rows_ = 0;
+    int width_ = 0, height_ = 0, tileW_ = 256, tileH_ = 256, scrollX_ = 0, scrollY_ = 0;
+    float zoom_ = 1.0f;
     sc4::ITiledScrollingCanvasSource* source_ = nullptr;
-    std::vector<std::pair<std::unique_ptr<Buffer>, bool>> tiles_;   // buffer, dirty
-    bool dirty_ = false;
+    LruList lru_;
+    std::map<TileKey, LruList::iterator> index_;
 };
 std::vector<TiledCanvas*> g_layers;
 
@@ -347,6 +459,8 @@ public:
         }
     }
     void SetScrollPos(int x, int y) override { view_->SetScrollPos(x, y); }
+    void SetZoom(float zoom) override { view_->SetZoom(zoom); }
+    float Zoom() const override { return view_->Zoom(); }
     RegionViewCity* GetCityAtPoint(int x, int y) override { return CopyOf(view_->GetCityAtPoint(x, y)); }
     RegionViewCity* GetSelectedCity() override { return CopyOf(view_->GetSelectedCity()); }
     void ClearSelection() override { view_->ClearSelection(); }
@@ -457,6 +571,123 @@ public:
         }
     } newRegion_;
     sc4::INewRegionNation* NewRegionNation() override { return Nation() ? &newRegion_ : nullptr; }
+
+    // Phase 3 In-Game Region Builder host: creates/edits regions, writes config.bmp, and generates cities from height buffers.
+    struct RegionBuilderHostImpl final : sc4::IRegionBuilderHost {
+        explicit RegionBuilderHostImpl(ScreenHost* h) : owner(h) {}
+        ScreenHost* owner = nullptr;
+
+        static cRZString ConfigBmpPathForRegion(cISC4Region* region) {
+            cRZString path;
+            if (!region) return path;
+            if (IRegionHost* rHost = RegionHost()) {
+                rHost->GetRegionDirectory(path);
+            } else if (cISC4Nation* nation = Nation()) {
+                if (cRZString* dir = nation->GetRegionDirectory()) path = *dir;
+            }
+            if (cIGZString* dirName = region->GetDirectoryName()) {
+                path.AppendChars(dirName->ToChar(), dirName->Strlen());
+            }
+            path.AppendChars("/config.bmp", 11);
+            return path;
+        }
+
+        std::vector<std::string> RegionNames() override {
+            return owner->newRegion_.RegionNames();
+        }
+
+        int CreateAndSelectRegion(const cIGZString& name,
+                                  std::uint32_t baseTerrainType,
+                                  const sc4::cSC4RegionLayoutEditor& layout) override {
+            cISC4Nation* nation = Nation();
+            if (!nation) return -1;
+            const std::uint32_t index = nation->AddNewRegion(name);
+            cISC4Region* region = nation->GetRegion(index);
+            if (!region) return -1;
+
+            const cRZString configPath = ConfigBmpPathForRegion(region);
+            layout.SaveToBmpFile(configPath);
+
+            region->Init();
+            region->SetBaseTerrainType(static_cast<cISC4Region::eBaseTerrainType>(baseTerrainType));
+            region->Shutdown();
+
+            nation->SetActiveRegion(index);
+            return static_cast<int>(index);
+        }
+
+        bool LoadCurrentRegionLayout(cRZString& outName, sc4::cSC4RegionLayoutEditor& outLayout) override {
+            cISC4Region* region = ActiveRegion();
+            if (!region) return false;
+            if (cIGZString* rName = region->GetName()) outName = cRZString(*rName);
+
+            const cRZString configPath = ConfigBmpPathForRegion(region);
+            if (!outLayout.LoadFromBmpFile(configPath)) {
+                sc4::SC4RectT<int> bounds{0, 0, 15, 15};
+                region->GetBoundingRect(bounds);
+                const int w = std::clamp(bounds.x1 - bounds.x0 + 1, sc4::kRegionMinCells, sc4::kRegionMaxCells);
+                const int h = std::clamp(bounds.z1 - bounds.z0 + 1, sc4::kRegionMinCells, sc4::kRegionMaxCells);
+                outLayout.Resize(w, h, 2);
+                std::vector<cISC4Region::cLocation> locs;
+                region->GetCityLocations(locs);
+                for (const auto& loc : locs) {
+                    outLayout.PaintTile(loc.x, loc.z, loc.size, false);
+                }
+            }
+
+            // Lock any tiles that already have an established .sc4 save in the active region
+            outLayout.ClearAllLocks();
+            for (const sc4::RegionLayoutTile& tile : outLayout.Tiles()) {
+                cRZAutoRefCount<cISC4RegionalCity>* holder = region->GetCity(tile.x, tile.z);
+                if (holder && holder->get() && Concrete(holder->get())->GetEstablished()) {
+                    outLayout.SetTileLockedAtCell(tile.x, tile.z, true);
+                }
+            }
+            return true;
+        }
+
+        bool ApplyLayoutToCurrentRegion(const sc4::cSC4RegionLayoutEditor& layout) override {
+            cISC4Region* region = ActiveRegion();
+            if (!region) return false;
+            const cRZString configPath = ConfigBmpPathForRegion(region);
+            region->Shutdown();
+            const bool saved = layout.SaveToBmpFile(configPath);
+            region->Init();
+            return saved;
+        }
+
+        bool BrowseForHeightField(cRZString& outPath) override {
+            return native::RunLoadHeightFieldDialog(outPath);
+        }
+
+        bool GenerateCityFromRegionHeightBuffer(const sc4::RegionLayoutTile& tile,
+                                                cIGZBuffer* regionHeightBuffer) override {
+            if (!owner || !regionHeightBuffer) return false;
+            sc4::RegionViewCity viewCity;
+            viewCity.x = tile.x;
+            viewCity.z = tile.z;
+            viewCity.size = tile.sizeLog2;
+            viewCity.left = tile.x + tile.EdgeCells() - 1;
+            viewCity.top = tile.z + tile.EdgeCells() - 1;
+            owner->DeleteCity(viewCity);
+            sc4::RegionCityRef* ref = owner->FindOrCreateCity(viewCity, true);
+            if (!ref) return false;
+
+            cIGZBuffer* savedBitmap = owner->heightBitmap_;
+            owner->heightBitmap_ = regionHeightBuffer;
+            const bool ok = owner->NewCityFromHeightField(ref, tile.x * 64, tile.z * 64, tile.CityCells());
+            owner->heightBitmap_ = savedBitmap;
+            return ok;
+        }
+
+        void ShowNotification(const cIGZString& message, const cIGZString& title) override {
+            if (owner) owner->ShowMessageBox(cRZString(message), cRZString(title));
+        }
+    } regionBuilderHost_{this};
+
+    sc4::IRegionBuilderHost* RegionBuilderHost() override {
+        return Nation() ? &regionBuilderHost_ : nullptr;
+    }
     const char* RegionNameAt(int index) override {
         cISC4Region* region = Nation() ? Nation()->GetRegion(std::uint32_t(index)) : nullptr;
         cIGZString* name = region ? region->GetName() : nullptr;
@@ -619,10 +850,65 @@ public:
         factory->AddRef();
         const bool loaded = factory->LoadFromFile(path, &heightBitmap_, 2);
         factory->Release();
-        if (!loaded || !heightBitmap_) return false;
-        const cRZRect* area = heightBitmap_->GetBufferArea();
-        width = area->right - area->left;
-        height = area->bottom - area->top;
+        if (loaded && heightBitmap_) {
+            const cRZRect* area = heightBitmap_->GetBufferArea();
+            width = area->right - area->left;
+            height = area->bottom - area->top;
+            return true;
+        }
+        // Fallback to universal heightmap loader (supports 8/24/32-bit BMP, PNG, and square RAW files)
+        std::vector<std::uint8_t> heights;
+        int w = 0, h = 0;
+        if (!sc4::cSC4RegionGenerator::LoadHeightFieldFile(path, heights, w, h) || w <= 0 || h <= 0) {
+            return false;
+        }
+        auto* buf = new cGZBuffer();
+        buf->AddRef();
+        if (!buf->Init(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), cGZBufferColorType{2, 8})) {
+            buf->Release();
+            return false;
+        }
+        if (buf->Lock(static_cast<cIGZBuffer::eLockFlags>(0x8080))) {
+            for (int z = 0; z < h; ++z) {
+                for (int x = 0; x < w; ++x) {
+                    buf->SetPixel(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z),
+                                  heights[static_cast<std::size_t>(z * w + x)]);
+                }
+            }
+            buf->Unlock(static_cast<cIGZBuffer::eLockFlags>(0x8080));
+        }
+        heightBitmap_ = buf;
+        width = w;
+        height = h;
+        return true;
+    }
+    bool ResampleHeightFieldBitmap(int targetW, int targetH) override {
+        if (!heightBitmap_ || targetW <= 1 || targetH <= 1) return false;
+        std::vector<std::uint8_t> srcHeights;
+        int srcW = 0, srcH = 0;
+        if (!sc4::cSC4RegionGenerator::ExtractHeightsFromBuffer(heightBitmap_, srcHeights, srcW, srcH)) {
+            return false;
+        }
+        std::vector<std::uint8_t> resampled(static_cast<std::size_t>(targetW * targetH), 0);
+        sc4::cSC4RegionGenerator::ResampleBicubic(srcHeights.data(), srcW, srcH,
+                                                  resampled.data(), targetW, targetH);
+        auto* buf = new cGZBuffer();
+        buf->AddRef();
+        if (!buf->Init(static_cast<std::uint32_t>(targetW), static_cast<std::uint32_t>(targetH), cGZBufferColorType{2, 8})) {
+            buf->Release();
+            return false;
+        }
+        if (buf->Lock(static_cast<cIGZBuffer::eLockFlags>(0x8080))) {
+            for (int z = 0; z < targetH; ++z) {
+                for (int x = 0; x < targetW; ++x) {
+                    buf->SetPixel(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(z),
+                                  resampled[static_cast<std::size_t>(z * targetW + x)]);
+                }
+            }
+            buf->Unlock(static_cast<cIGZBuffer::eLockFlags>(0x8080));
+        }
+        ReleaseHeightFieldBitmap();
+        heightBitmap_ = buf;
         return true;
     }
     void ReleaseHeightFieldBitmap() override {
@@ -681,6 +967,71 @@ public:
         return image ? new BitmapBuffer(image) : nullptr;
     }
     IWinBuffer* CreateBlankDisplayBuffer() override { return new BitmapBuffer(); }
+    bool ScaleDefaultSnapshot(IWinBuffer* baseImage, IWinBuffer* baseMask, int scale,
+                              IWinBuffer** outImage, IWinBuffer** outMask) override {
+        if (scale <= 1 || !baseImage || !baseMask || !outImage || !outMask) return false;
+        auto resample = [scale](IWinBuffer* srcWin) -> IWinBuffer* {
+            cGZBuffer* src = static_cast<BitmapBuffer*>(srcWin)->Pixels();
+            if (!src || !src->Lock(cIGZBuffer::kLockRead)) return nullptr;
+            const cRZRect* area = src->GetBufferArea();
+            const int sw = area->right - area->left, sh = area->bottom - area->top;
+            if (sw <= 0 || sh <= 0) {
+                src->Unlock(cIGZBuffer::kLockRead);
+                return nullptr;
+            }
+            const int dw = sw * scale, dh = sh * scale;
+            auto* dst = new cGZBuffer();
+            dst->AddRef();
+            if (!dst->Init(static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh),
+                           cGZBufferColorType{kBufferColorARGB8888, 32}) ||
+                !dst->Lock(cIGZBuffer::kLockWrite)) {
+                src->Unlock(cIGZBuffer::kLockRead);
+                dst->Release();
+                return nullptr;
+            }
+            for (int y = 0; y < dh; ++y) {
+                const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(scale) - 0.5f;
+                const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+                const int y1 = std::min(y0 + 1, sh - 1);
+                const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+                for (int x = 0; x < dw; ++x) {
+                    const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(scale) - 0.5f;
+                    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+                    const int x1 = std::min(x0 + 1, sw - 1);
+                    const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                    const std::uint32_t p00 = src->GetPixel(static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0));
+                    const std::uint32_t p10 = src->GetPixel(static_cast<std::uint32_t>(x1), static_cast<std::uint32_t>(y0));
+                    const std::uint32_t p01 = src->GetPixel(static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y1));
+                    const std::uint32_t p11 = src->GetPixel(static_cast<std::uint32_t>(x1), static_cast<std::uint32_t>(y1));
+                    std::uint32_t outPx = 0;
+                    for (int shift = 0; shift <= 24; shift += 8) {
+                        const float c00 = static_cast<float>((p00 >> shift) & 0xffu);
+                        const float c10 = static_cast<float>((p10 >> shift) & 0xffu);
+                        const float c01 = static_cast<float>((p01 >> shift) & 0xffu);
+                        const float c11 = static_cast<float>((p11 >> shift) & 0xffu);
+                        const float top = c00 + (c10 - c00) * tx;
+                        const float bot = c01 + (c11 - c01) * tx;
+                        const std::uint32_t v = static_cast<std::uint32_t>(std::clamp(static_cast<int>(top + (bot - top) * ty + 0.5f), 0, 255));
+                        outPx |= (v << shift);
+                    }
+                    dst->SetPixel(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), outPx);
+                }
+            }
+            dst->Unlock(cIGZBuffer::kLockWrite);
+            src->Unlock(cIGZBuffer::kLockRead);
+            return new BitmapBuffer(dst);
+        };
+        IWinBuffer* img = resample(baseImage);
+        IWinBuffer* msk = img ? resample(baseMask) : nullptr;
+        if (!img || !msk) {
+            if (img) img->Release();
+            if (msk) msk->Release();
+            return false;
+        }
+        *outImage = img;
+        *outMask = msk;
+        return true;
+    }
     // The pictures a city file carries for the region map: PNG records {0x8a2482b9, 0x4a2482bb, 0} (the city's block) and 2 (its mask).
     bool LoadCityThumbnails(int x, int z, IWinBuffer** image, IWinBuffer** mask, IWinBuffer** altImage, IWinBuffer** altMask) override {
         cISC4Region* region = ActiveRegion();

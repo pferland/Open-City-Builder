@@ -152,7 +152,7 @@ public:
     void UpdateSlope();
     std::uint8_t GetFacing() const { return facing_; }
     void SetFacing(int facing) { facing_ = static_cast<std::uint8_t>(facing); }
-    std::uint8_t RectByte(int i) const { return rect_[i]; }
+    std::uint16_t RectByte(int i) const { return rect_[i]; }
     void GetSourceCells(std::int32_t out[4]) const;
 
     // flags / state
@@ -232,7 +232,7 @@ private:
     std::uint32_t DeveloperTypeFor(std::uint32_t purpose, std::int32_t wealth) const;
 
     std::uint32_t refCount_ = 0;
-    std::uint8_t rect_[4] = {};                 // +0x40 x0, z0, x1, z1
+    std::uint16_t rect_[4] = {};                // +0x40 x0, z0, x1, z1
     float altitude_ = 0;                        // +0x44
     float slope_ = 0;                           // +0x48
     float slopeAtConstruction_ = 0;             // +0x4c
@@ -248,7 +248,7 @@ private:
     float jobs_[3] = {};                        // +0xc0
     bool initialized_ = false;                  // +0xcc
     std::uint8_t flags_ = 0;                    // +0xcd
-    std::uint8_t cellX_ = 0, cellZ_ = 0;        // +0xce, +0xcf
+    std::uint16_t cellX_ = 0, cellZ_ = 0;       // +0xce, +0xcf
     std::uint8_t sizeX_ = 0, sizeZ_ = 0;       // +0xd0, +0xd1
     std::uint8_t facing_ = 0;                   // +0xd2
     std::uint8_t state_ = 0;                    // +0xd3

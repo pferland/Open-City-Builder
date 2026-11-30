@@ -787,6 +787,40 @@ int main() {
     }
 
     //-----------------------------------------------------------------------------------------------------------------
+    // Mixed-size neighbor geometry (8x8 XL bordering 4x4 L and 16x16 XXL)
+    //-----------------------------------------------------------------------------------------------------------------
+    {
+        Fixture mf;
+        mf.host.cellsX = 512;
+        mf.host.cellsZ = 512;
+        mf.PlaceCurrent(4, 4, 8, 8);
+        auto registerFootprint = [&](FakeRegionalCity* city, int x0, int z0, int w, int h) {
+            for (int gx = x0; gx < x0 + w; ++gx)
+                for (int gz = z0; gz < z0 + h; ++gz) mf.host.region[{gx, gz}] = city;
+        };
+        registerFootprint(mf.current.get(), 4, 4, 8, 8);
+        FakeRegionalCity* smallNorth = mf.AddCity(4, 0, 4, 4);
+        registerFootprint(smallNorth, 4, 0, 4, 4);
+        FakeRegionalCity* megaEast = mf.AddCity(12, 4, 16, 16);
+        registerFootprint(megaEast, 12, 4, 16, 16);
+
+        CHECK(sc4::cSC4NeighborsSimulator::IsValidConnectionCell(100, -1, mf.current.get()));
+        CHECK(sc4::cSC4NeighborsSimulator::IsValidConnectionCell(512, 450, mf.current.get()));
+        CHECK(!sc4::cSC4NeighborsSimulator::IsValidConnectionCell(512, 512, mf.current.get()));
+        int rx = 0, rz = 0, nx = 0, nz = 0;
+        cISC4RegionalCity* nCity = nullptr;
+        CHECK(sc4::cSC4NeighborsSimulator::ConvertConnectionCellToNeighborCell(100, -1, rx, rz, &nCity, nx, nz));
+        CHECK(nCity == smallNorth && rx == 5 && rz == 3 && nx == 100 && nz == 256);
+        int bx = 0, bz = 0;
+        CHECK(sc4::cSC4NeighborsSimulator::ConvertNeighborCellToConnectionCell(smallNorth, 100, 256, bx, bz));
+        CHECK(bx == 100 && bz == -1);
+        CHECK(sc4::cSC4NeighborsSimulator::ConvertConnectionCellToNeighborCell(512, 450, rx, rz, &nCity, nx, nz));
+        CHECK(nCity == megaEast && rx == 12 && rz == 11 && nx == -1 && nz == 450);
+        CHECK(sc4::cSC4NeighborsSimulator::ConvertNeighborCellToConnectionCell(megaEast, -1, 450, bx, bz));
+        CHECK(bx == 512 && bz == 450);
+    }
+
+    //-----------------------------------------------------------------------------------------------------------------
     // RequestCreateConnection
     //-----------------------------------------------------------------------------------------------------------------
     {

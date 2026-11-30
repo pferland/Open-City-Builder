@@ -1037,8 +1037,8 @@ std::uint32_t cSC4MySimDispatch::updateState() {
             if (!route_.empty()) {
                 const RouteData tail = route_.back();
                 if (startRect[0] == startRect[2] && startRect[1] == startRect[3]) {
-                    RouteData corner{static_cast<std::uint8_t>(startRect[0] & 0xff),
-                                     static_cast<std::uint8_t>(startRect[1] & 0xff), tail.travelType};
+                    RouteData corner{static_cast<std::uint16_t>(startRect[0]),
+                                     static_cast<std::uint16_t>(startRect[1]), tail.travelType};
                     route_.push_back(corner);
                 }
                 RouteData walk{tail.x, tail.z, 0xfe};
@@ -1651,7 +1651,14 @@ bool cSC4MySimDispatch::DoMessage(cIGZMessage2* message) {
 // ---------------------------------------------------------------------------------------------------------------
 bool cSC4MySimDispatch::Write(cIGZOStream& stream) const {
     IMySimDispatchHost* host = Host();
-    stream.SetUint32(1);
+    bool wideRoute = false;
+    for (const RouteData& data : route_) {
+        if (data.x > 0xff || data.z > 0xff) {
+            wideRoute = true;
+            break;
+        }
+    }
+    stream.SetUint32(wideRoute ? 2u : 1u);
     stream << follow_;
     const std::uint32_t scalars[18] = {
         static_cast<std::uint32_t>(destinationApproachDistance_), static_cast<std::uint32_t>(destinationProximityMin_),
@@ -1679,8 +1686,13 @@ bool cSC4MySimDispatch::Write(cIGZOStream& stream) const {
 
     stream.SetUint32(static_cast<std::uint32_t>(route_.size()));
     for (const RouteData& data : route_) {
-        stream.SetUint8(data.x);
-        stream.SetUint8(data.z);
+        if (wideRoute) {
+            stream.SetUint16(data.x);
+            stream.SetUint16(data.z);
+        } else {
+            stream.SetUint8(static_cast<std::uint8_t>(data.x));
+            stream.SetUint8(static_cast<std::uint8_t>(data.z));
+        }
         stream.SetUint8(data.travelType);
     }
 
@@ -1782,10 +1794,16 @@ bool cSC4MySimDispatch::Read(cIGZIStream& stream) {
     stream.GetUint32(value);
     for (std::uint32_t i = 0; i < value; ++i) {
         RouteData data;
-        std::uint8_t byte = 0;
-        stream.GetUint8(byte); data.x = byte;
-        stream.GetUint8(byte); data.z = byte;
-        stream.GetUint8(byte); data.travelType = byte;
+        if (version >= 2) {
+            stream.GetUint16(data.x);
+            stream.GetUint16(data.z);
+        } else {
+            std::uint8_t byte = 0;
+            stream.GetUint8(byte); data.x = byte;
+            stream.GetUint8(byte); data.z = byte;
+        }
+        std::uint8_t type = 0;
+        stream.GetUint8(type); data.travelType = type;
         route_.push_back(data);
     }
 

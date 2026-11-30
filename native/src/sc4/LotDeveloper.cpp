@@ -965,8 +965,8 @@ void cSC4LotDeveloper::SetEmptyLotBaseTexture(cSC4Lot* lot) {
                 else if (facing == 1) sides[1] = 2;
             }
             LotBaseTextureSpecification spec;
-            spec.cellX = static_cast<std::uint8_t>(x);
-            spec.cellZ = static_cast<std::uint8_t>(z);
+            spec.cellX = static_cast<std::uint16_t>(x);
+            spec.cellZ = static_cast<std::uint16_t>(z);
             bool flip = false;
             GetBoundaryLotTexture(sides, spec.textureId, spec.rotation, flip);         // this vslot 0x150
             spec.flip = flip ? 1 : 0;
@@ -1552,8 +1552,8 @@ void cSC4LotDeveloper::SetNormalLotBaseTexture(cSC4Lot* lot, cSC4LotConfiguratio
         }
         LotBaseTextureSpecification spec;
         spec.textureId = texture;
-        spec.cellX = static_cast<std::uint8_t>(static_cast<int>(position[0] * 0.0625f));
-        spec.cellZ = static_cast<std::uint8_t>(static_cast<int>(position[2] * 0.0625f));
+        spec.cellX = static_cast<std::uint16_t>(static_cast<int>(position[0] * 0.0625f));
+        spec.cellZ = static_cast<std::uint16_t>(static_cast<int>(position[2] * 0.0625f));
         spec.rotation = static_cast<std::uint8_t>(rotation);
         spec.flip = object.mirrored;
         spec.red = spec.green = spec.blue = spec.alpha = 0xff;

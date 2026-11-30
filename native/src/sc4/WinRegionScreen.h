@@ -76,8 +76,10 @@ constexpr std::uint32_t kRegionScreenSnapshotType = 0x6a1eed2c;
 constexpr std::uint32_t kRegionScreenSnapshotInstances[6][2] = {
     {0x6a231946, 0x6a231947}, {0xea23195d, 0xea23195e}, {0x0a2312d9, 0x0a2312d8},
     {0x6a6ca89e, 0x6a6ca89f}, {0x6a6ca6df, 0x6a6ca6de}, {0x0a6cab89, 0x0a6cab88}};
-// How many cells a city of each size code covers (1, 4, 16, read at 0x100a1b814).
+// How many cells a city of each size code covers (1, 4, 16, read at 0x100a1b814), plus extended OCB tiers (64, 256).
 constexpr int kRegionScreenCityCellCounts[3] = {1, 4, 16};
+constexpr int kRegionScreenMaxCitySizeCode = 4;
+inline int RegionScreenCityCellCount(std::uint32_t sizeCode) { return 1 << (2 * (sizeCode & 0x1f)); }
 
 // Messages (the 17 types the notification helper registers, 0x100a1b6a0).
 constexpr std::uint32_t kRegionScreenMsgTypes[17] = {
@@ -204,6 +206,8 @@ public:
     virtual void AddCity(const RegionViewCity& city) = 0;                       // @ 0x10075afc6 region view AddCity
     virtual void UpdateCity(RegionViewCity* city) = 0;                          // @ 0x10075d5e6
     virtual void SetScrollPos(int x, int y) = 0;                                // @ 0x10075d9dc
+    virtual void SetZoom(float zoom) { (void)zoom; }
+    virtual float Zoom() const { return 1.0f; }
     virtual RegionViewCity* GetCityAtPoint(int x, int y) = 0;                   // @ 0x10075db8a
     virtual RegionViewCity* GetSelectedCity() = 0;                              // @ 0x10075ddb2
     virtual void ClearSelection() = 0;                                          // @ 0x10075dce8
@@ -313,6 +317,8 @@ public:
     virtual void SelectRegion(int index) = 0;                               // region vslot 0x48
     // the new-region dialog's nation (cISC4Nation AddNewRegion + the region's base terrain type); null = no nation
     virtual INewRegionNation* NewRegionNation() { return nullptr; }
+    // the Phase 3 Region Builder host; when non-null, "Create New Region" (0x2a5b0000) and Ctrl+B/F4 launch the Region Builder
+    virtual class IRegionBuilderHost* RegionBuilderHost() { return nullptr; }
     virtual const char* RegionNameAt(int index) = 0;                        // region vslot 0x58 -> 0x18 -> 0x38
     virtual const char* RegionName() = 0;                                   // city list vslot 0x18 -> vslot 0x38
     virtual bool ReloadRegion() = 0;                                        // cISC4App vslot 0x60 (0)
@@ -351,6 +357,8 @@ public:
     virtual bool RunLoadHeightFieldDialog(cRZString& path) { (void)path; return false; }
     // cSLBuffer(path, 2, 0): the picture as an 8-bit buffer, its width and height; false when it does not load.
     virtual bool LoadHeightFieldBitmap(const cRZString& path, int& width, int& height) { (void)path; (void)width; (void)height; return false; }
+    // Bicubic resampler for MakeWholeRegion when an imported heightmap does not match (cellsX * 64 + 1) x (cellsZ * 64 + 1)
+    virtual bool ResampleHeightFieldBitmap(int targetW, int targetH) { (void)targetW; (void)targetH; return false; }
     virtual void ReleaseHeightFieldBitmap() {}
     // The window manager's message box (vslot 0xb0: text, title, 0, 1, 0).
     virtual void ShowMessageBox(const cRZString& text, const cRZString& title) { (void)text; (void)title; }
@@ -374,6 +382,14 @@ public:
     // missing: SL::spGS vslot 0x28 makes a blank display-format buffer. Both return one reference.
     virtual IWinBuffer* LoadRegionScreenSnapshot(std::uint32_t instance) = 0;
     virtual IWinBuffer* CreateBlankDisplayBuffer() = 0;
+    // Procedurally scales a base 4x4 (256-cell) default image+mask pair for extended city tiles (8x8, 16x16).
+    virtual bool ScaleDefaultSnapshot(IWinBuffer* baseImage, IWinBuffer* baseMask, int scale,
+                                      IWinBuffer** outImage, IWinBuffer** outMask) {
+        (void)baseImage; (void)baseMask; (void)scale;
+        if (outImage) *outImage = nullptr;
+        if (outMask) *outMask = nullptr;
+        return false;
+    }
 
     // --- tuning
     // SL::spRM lookup of {0x6534284a, 0x690f693f, 0xaa383bfe} with iid 0xa52160f5; returns the property holder with one
@@ -423,6 +439,7 @@ public:
     bool GZOnMouseMove(int x, int y, std::uint32_t modifiers) override;   // @ 0x100237794
     bool GZOnMouseDownL(int x, int y, std::uint32_t modifiers) override;  // @ 0x1002377b2
     bool GZOnMouseDownR(int x, int y, std::uint32_t modifiers) override;  // @ 0x100237bda
+    bool GZOnMouseWheel(int x, int y, std::uint32_t modifiers, int delta) override;
     bool GZOnKeyDown(std::uint32_t key, std::uint32_t modifiers) override;   // @ 0x10023b7ac
     bool GZOnKeyUp(std::uint32_t key, std::uint32_t modifiers) override;     // @ 0x10023b7b4
     bool GZOnCommand(std::uint32_t command, std::uint64_t param) override;   // @ 0x10023b92a (PARTIAL)
@@ -449,6 +466,7 @@ public:
     bool ProcessCommand(std::uint32_t command, cIGZCommandParameterSet* input,
                         cIGZCommandParameterSet* output);          // @ 0x10023a1fc
     void MakeWholeRegion();                                        // @ 0x10023a66c (PARTIAL)
+    void OpenRegionBuilder(bool editCurrentRegion = false);
     RegionCityRef* GetOrCreateRegionalCity(const RegionViewCity& city, bool create);   // @ 0x10023ae9c (PARTIAL)
     bool LoadRegion(const cRZString& name);                        // @ 0x10023b130
     bool LaunchCity(const cRZString& name, std::uint32_t size, cRZString& out, bool empty);   // @ 0x10023b366
@@ -475,6 +493,12 @@ public:
     float TargetX() const { return targetX_; }
     float TargetY() const { return targetY_; }
     void SetTarget(float x, float y) { targetX_ = x; targetY_ = y; }
+    float Zoom() const { return zoom_; }
+    float TargetZoom() const { return targetZoom_; }
+    float FitZoom() const { return fitZoom_; }
+    void SetZoom(float zoom, float anchorX, float anchorY, bool immediate);
+    bool StepZoom(int direction);
+    std::vector<float> ZoomStops() const;
     bool Smoothing() const { return smoothing_; }
     int BoundMinX() const { return boundMinX_; }
     int BoundMinY() const { return boundMinY_; }
@@ -505,6 +529,8 @@ public:
     void SetView(IRegionView* view);   // the screen takes ownership
 
 private:
+    void UpdateScrollBoundsForZoom();
+    bool HandleZoomKey(std::uint32_t key, std::uint32_t modifiers);
     // The two secondary vtables sit at +0x150 / +0x158, so every member starts at +0x160.
     IRegionView* view_ = nullptr;                          // +0x160
     cSC4WinRegionClouds* clouds_ = nullptr;                // +0x168
@@ -516,6 +542,8 @@ private:
     INotificationHelper* notifications_ = nullptr;         // +0x1b8 (the original object is 0x18 bytes inline)
     std::vector<RegionViewCity> cities_;                   // +0x1d0
     std::array<IWinBuffer*, 12> snapshots_{};              // +0x1e8: large [0..5], small [6..11]
+    // Cached scaled default snapshots for size >= 3 (2 sets * 2 extended tiers {8x8, 16x16} * {image, mask}).
+    std::array<IWinBuffer*, 8> extendedSnapshots_{};
     cIGZUnknown* graphicSystem_ = nullptr;                 // +0x248
     IRegionFrameService* frameService_ = nullptr;          // +0x250
     IEffectsManager* effects_ = nullptr;                   // +0x258
@@ -551,6 +579,14 @@ private:
     bool smoothing_ = false;                               // +0x314
     bool panelsVisible_ = false;                           // +0x315
     [[maybe_unused]] std::uint8_t pad316_[2] = {};
+    float zoom_ = 1.0f;
+    float targetZoom_ = 1.0f;
+    float fitZoom_ = 1.0f;
+    float zoomAnchorX_ = 0.0f;
+    float zoomAnchorY_ = 0.0f;
+    bool zoomAnchorValid_ = false;
+    bool hasWorldBox_ = false;
+    float worldBoxMinX_ = 0.0f, worldBoxMinY_ = 0.0f, worldBoxMaxX_ = 0.0f, worldBoxMaxY_ = 0.0f;
 };
 
 }  // namespace sc4

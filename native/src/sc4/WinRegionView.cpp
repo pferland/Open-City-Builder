@@ -59,6 +59,75 @@ void ReleasePtr(T*& pointer) {
     }
 }
 
+int FloorDiv(int a, int b) {
+    const int q = a / b;
+    const int r = a % b;
+    return (r != 0 && ((r < 0) != (b < 0))) ? (q - 1) : q;
+}
+
+template <class Run>
+void BuildPremultipliedRuns(const std::vector<std::uint32_t>& pixels, int w, int h, std::vector<Run>& out) {
+    out.clear();
+    for (int row = 0; row < h; ++row) {
+        const std::uint32_t* prow = &pixels[static_cast<std::size_t>(row) * w];
+        int state = 0, runStart = 0;
+        for (int col = 0; col < w; ++col) {
+            const std::uint32_t px = prow[col];
+            const int now = (px >> 24) == 0 ? 0 : ((px >> 24) < 0xff ? 1 : 2);
+            if (now != state) {
+                if (state != 0) out.push_back({row, runStart, col, state == 2});
+                runStart = col;
+                state = now;
+            }
+        }
+        if (state != 0) out.push_back({row, runStart, w, state == 2});
+    }
+}
+
+template <class Run>
+void BlitPremultipliedRuns(cIGZBuffer* buffer, const cRZRect& tileArea, int left, int top, int width,
+                           const std::vector<std::uint32_t>& pixels, const std::vector<Run>& runs) {
+    const int labelMargin = 0;
+    (void)labelMargin;
+    if (!buffer->Lock(cIGZBuffer::kLockWrite)) return;
+    auto* destination = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
+    const std::uint32_t destinationPitch = buffer->GetColorSurfaceStride();
+    for (const Run& run : runs) {
+        const int ty = top + run.y;
+        if (ty < tileArea.top || ty >= tileArea.bottom) continue;
+        const int x0 = std::max(left + run.x0, tileArea.left), x1 = std::min(left + run.x1, tileArea.right);
+        if (x0 >= x1) continue;
+        const std::uint32_t* from = &pixels[std::size_t(run.y) * width + std::size_t(x0 - left)];
+        auto* to = reinterpret_cast<std::uint32_t*>(destination + static_cast<std::size_t>(ty) * destinationPitch) + x0;
+        if (run.opaque) {
+            std::memcpy(to, from, std::size_t(x1 - x0) * 4);
+            continue;
+        }
+        for (int col = x0; col < x1; ++col, ++from, ++to) {
+            const std::uint32_t src = *from, a = src >> 24;
+            if (a == 0) continue;
+            const std::uint32_t back = *to, keep = 0xffu - a;
+            std::uint32_t out = 0xff000000u;
+            for (int shift = 0; shift <= 16; shift += 8) {
+                const std::uint32_t v = ((((back >> shift) & 0xff) * keep + 0x80) >> 8) + ((src >> shift) & 0xff);
+                out |= std::min<std::uint32_t>(v, 0xff) << shift;
+            }
+            *to = out;
+        }
+    }
+    buffer->Unlock(cIGZBuffer::kLockWrite);
+}
+
+void TintSelectionBox(std::uint32_t& px, std::uint32_t c, int weight) {
+    if (weight <= 0) return;
+    std::uint32_t out = px & 0xff000000u;
+    for (int shift = 0; shift <= 16; shift += 8) {
+        const int pc = int((px >> shift) & 0xff), sc = int((c >> shift) & 0xff);
+        out |= std::uint32_t(std::uint8_t(pc + (((sc - pc) * weight + 0x80) >> 8))) << shift;
+    }
+    px = out;
+}
+
 // (anonymous namespace)::SetupScript @ 0x10075e634: walk the signpost's children, clear flag 0x8000 and point every
 // button's notification target (iid 0x8810) at the view's notification target, then recurse.
 bool SetupScript(cIGZWin* parent, std::uint32_t id, void* child, void* context) {
@@ -346,7 +415,6 @@ const cSC4WinRegionView::PreparedCity& cSC4WinRegionView::Prepare(const cSC4Regi
     for (int row = 0; row < h; ++row) {
         std::uint32_t* prow = &p.pixels[std::size_t(row) * w];
         const std::uint32_t* below = row + 1 < h ? &p.pixels[std::size_t(row + 1) * w] : nullptr;
-        int state = 0, runStart = 0;
         for (int col = 0; col < w; ++col) {
             std::uint32_t px = prow[col];
             if (px < 0xff000000u) {
@@ -359,18 +427,154 @@ const cSC4WinRegionView::PreparedCity& cSC4WinRegionView::Prepare(const cSC4Regi
                     const std::uint32_t v = pc + ((((rc * ib + 0x80) >> 8) + bc) * ip + 0x80 >> 8);
                     out |= std::min<std::uint32_t>(v, 0xff) << shift;
                 }
-                prow[col] = px = out;
-            }
-            const int now = (px >> 24) == 0 ? 0 : ((px >> 24) < 0xff ? 1 : 2);
-            if (now != state) {
-                if (state != 0) p.runs.push_back({row, runStart, col, state == 2});
-                runStart = col;
-                state = now;
+                prow[col] = out;
             }
         }
-        if (state != 0) p.runs.push_back({row, runStart, w, state == 2});
     }
+    BuildPremultipliedRuns(p.pixels, w, h, p.runs);
     return p;
+}
+
+const cSC4WinRegionView::PreparedCity::MipLevel& cSC4WinRegionView::EnsureMip(const PreparedCity& base, int lod) {
+    if (lod <= 0) {
+        static const PreparedCity::MipLevel kEmpty{};
+        return kEmpty;
+    }
+    while (static_cast<int>(base.mips.size()) < lod) {
+        const int prevIdx = static_cast<int>(base.mips.size());
+        const int sw = prevIdx == 0 ? base.width : base.mips[static_cast<std::size_t>(prevIdx - 1)].width;
+        const int sh = prevIdx == 0 ? base.height : base.mips[static_cast<std::size_t>(prevIdx - 1)].height;
+        const std::vector<std::uint32_t>& src = prevIdx == 0 ? base.pixels : base.mips[static_cast<std::size_t>(prevIdx - 1)].pixels;
+
+        PreparedCity::MipLevel next;
+        next.width = std::max(1, (sw + 1) / 2);
+        next.height = std::max(1, (sh + 1) / 2);
+        next.pixels.resize(static_cast<std::size_t>(next.width) * next.height, 0u);
+        for (int dy = 0; dy < next.height; ++dy) {
+            const int sy0 = dy * 2;
+            const int sy1 = std::min(sy0 + 1, sh - 1);
+            const int rowCount = (sy1 != sy0) ? 2 : 1;
+            for (int dx = 0; dx < next.width; ++dx) {
+                const int sx0 = dx * 2;
+                const int sx1 = std::min(sx0 + 1, sw - 1);
+                const int colCount = (sx1 != sx0) ? 2 : 1;
+                const int count = rowCount * colCount;
+                std::uint32_t a = 0, r = 0, g = 0, b = 0;
+                for (int ry = 0; ry < rowCount; ++ry) {
+                    const std::uint32_t* srow = &src[static_cast<std::size_t>(sy0 + ry) * sw];
+                    for (int cx = 0; cx < colCount; ++cx) {
+                        const std::uint32_t p = srow[sx0 + cx];
+                        a += (p >> 24) & 0xffu;
+                        r += (p >> 16) & 0xffu;
+                        g += (p >> 8) & 0xffu;
+                        b += p & 0xffu;
+                    }
+                }
+                const std::uint32_t half = static_cast<std::uint32_t>(count / 2);
+                next.pixels[static_cast<std::size_t>(dy) * next.width + dx] =
+                    (((a + half) / static_cast<std::uint32_t>(count)) << 24) |
+                    (((r + half) / static_cast<std::uint32_t>(count)) << 16) |
+                    (((g + half) / static_cast<std::uint32_t>(count)) << 8) |
+                    ((b + half) / static_cast<std::uint32_t>(count));
+            }
+        }
+        BuildPremultipliedRuns(next.pixels, next.width, next.height, next.runs);
+        base.mips.push_back(std::move(next));
+    }
+    return base.mips[static_cast<std::size_t>(lod - 1)];
+}
+
+void cSC4WinRegionView::RenderTileAtScale(cIGZBuffer* buffer, int worldX, int worldY, int lod) {
+    if (!buffer) return;
+    if (lod <= 0) {
+        RenderTile(buffer, worldX - scrollX_, worldY - scrollY_);
+        return;
+    }
+    const int scale = 1 << lod;
+    const int tileMipX = FloorDiv(worldX, scale);
+    const int tileMipY = FloorDiv(worldY, scale);
+    if (backdrop_) {
+        const cRZRect* source = backdrop_->GetBufferArea();
+        const cRZRect* destination = buffer->GetBufferArea();
+        RZDrawBltTiled(buffer, backdrop_, *source, *destination, -tileMipX, -tileMipY, nullptr);
+    } else {
+        buffer->Fill(buffer->ConvertRGBValueToNative(0, 0, 0), static_cast<const cRZRect*>(nullptr));
+    }
+    if (cities_.empty()) return;
+    const cRZRect tileArea = *buffer->GetBufferArea();
+    for (cSC4RegionViewCity* city : cities_) {
+        if (!city || !city->image) continue;
+        const PreparedCity& base = Prepare(*city);
+        const PreparedCity::MipLevel& mip = EnsureMip(base, lod);
+        const int worldLeft = static_cast<int>(std::floor(city->mapX));
+        const int worldTop = static_cast<int>(std::floor(city->mapY)) - base.height;
+        const int left = static_cast<int>(std::lround(static_cast<float>(worldLeft) / static_cast<float>(scale))) - tileMipX;
+        const int top = static_cast<int>(std::lround(static_cast<float>(worldTop) / static_cast<float>(scale))) - tileMipY;
+        if (left >= tileArea.right || top >= tileArea.bottom || left + mip.width <= tileArea.left || top + mip.height <= tileArea.top)
+            continue;
+        BlitPremultipliedRuns(buffer, tileArea, left, top, mip.width, mip.pixels, mip.runs);
+    }
+    if (mapMode_ != 0) {
+        gz::cIGZDrawContext* context = nullptr;
+        for (cSC4RegionViewCity* city : cities_) {
+            if (!city || !city->image || city->icons.empty()) continue;
+            if (!context) {
+                void* raw = nullptr;
+                if (cIGZCOM* com = GZCOM(); com && com->CreateInstance(gzcom::kCLSID_cGZDrawContext, gz::kGZIID_cIGZDrawContext, &raw) && raw)
+                    context = static_cast<gz::cIGZDrawContext*>(raw);
+                if (!context) break;
+                context->SetTarget(buffer);
+                context->SetColor(0xffffffffu);
+                context->SetBltModulate(true);
+                context->SetAlphaBlend(1);
+            }
+            for (const RegionViewCityIcon& icon : city->icons) {
+                if (!icon.image) continue;
+                const cRZRect source = *icon.image->GetBufferArea();
+                const int iw = std::max(1, (source.right - source.left) / std::max(1, scale / 2));
+                const int ih = std::max(1, (source.bottom - source.top) / std::max(1, scale / 2));
+                const int cx = FloorDiv(icon.x, scale) - tileMipX;
+                const int cy = FloorDiv(icon.y, scale) - tileMipY;
+                const cRZRect destination{cx - iw / 2, cy - ih / 2, cx - iw / 2 + iw, cy - ih / 2 + ih};
+                context->Blt(icon.image, source, destination);
+            }
+        }
+        if (context) context->Release();
+    }
+    if (selected_ && !selected_->selectSpans.empty() && selected_->image) {
+        const PreparedCity& base = Prepare(*selected_);
+        const PreparedCity::MipLevel& mip = EnsureMip(base, lod);
+        const int worldLeft = static_cast<int>(std::floor(selected_->mapX));
+        const int worldTop = static_cast<int>(std::floor(selected_->mapY)) - base.height;
+        const int left = static_cast<int>(std::lround(static_cast<float>(worldLeft) / static_cast<float>(scale))) - tileMipX;
+        const int top = static_cast<int>(std::lround(static_cast<float>(worldTop) / static_cast<float>(scale))) - tileMipY;
+        const int clipLeft = std::max(left, tileArea.left), clipTop = std::max(top, tileArea.top);
+        const int clipRight = std::min(left + mip.width, tileArea.right), clipBottom = std::min(top + mip.height, tileArea.bottom);
+        if (clipRight > clipLeft && clipBottom > clipTop && buffer->Lock(cIGZBuffer::kLockWrite)) {
+            auto* bits = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
+            const std::uint32_t pitch = buffer->GetColorSurfaceStride();
+            const std::uint32_t c = labelColour2_;
+            const std::vector<std::uint32_t>& spans = selected_->selectSpans;
+            for (std::size_t i = 0; i + 1 < spans.size();) {
+                const int sy = static_cast<int>(spans[i] >> 16);
+                const int x0 = static_cast<int>(spans[i] & 0xffff), x1 = static_cast<int>(spans[i + 1] & 0xffff);
+                const std::size_t weights = i + 2;
+                i = weights + static_cast<std::size_t>(std::max(0, x1 - x0));
+                if ((sy % scale) != (scale / 2 % scale) && (scale > 1 && (sy % scale) != 0)) continue;
+                const int ty = top + (sy / scale);
+                if (ty < clipTop || ty >= clipBottom) continue;
+                auto* row = reinterpret_cast<std::uint32_t*>(bits + static_cast<std::size_t>(ty) * pitch);
+                const int txStart = std::max(clipLeft, left + (x0 / scale));
+                const int txEnd = std::min(clipRight, left + ((x1 + scale - 1) / scale));
+                for (int tx = txStart; tx < txEnd; ++tx) {
+                    const int sx = std::clamp((tx - left) * scale + scale / 2, x0, x1 - 1);
+                    const std::size_t at = weights + static_cast<std::size_t>(sx - x0);
+                    if (at < spans.size()) TintSelectionBox(row[tx], c, static_cast<int>(spans[at]));
+                }
+            }
+            buffer->Unlock(cIGZBuffer::kLockWrite);
+        }
+    }
 }
 
 void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x10075bb66 (Mac i386 0x005002da)
@@ -386,45 +590,20 @@ void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x
     // partly transparent ones blend with the colours taken as premultiplied (dst = src + dst * (255 - alpha) / 255).
     // Each city locks the tile for its picture and lets go before its label, which the font renderer locks itself.
     if (cities_.empty()) return;
-    std::uint8_t* destination = nullptr;
     const std::uint32_t destinationPitch = buffer->GetColorSurfaceStride();
     const cRZRect tileArea = *buffer->GetBufferArea();
     for (cSC4RegionViewCity* city : cities_) {
         if (!city || !city->image) continue;
         cRZRect rect;
-        GetRegionScreenRect(*city, rect);   // in view coordinates, i.e. canvas coordinates
-        const int left = rect.left - x, top = rect.top - y;
+        GetRegionPlayfieldRect(*city, rect);
+        const int left = rect.left - scrollX_ - x, top = rect.top - scrollY_ - y;
+        const int right = rect.right - scrollX_ - x, bottom = rect.bottom - scrollY_ - y;
         const int labelReach = (rect.right - rect.left) / 6 + 1;   // the label may be 4/3 of the picture's width
-        if (left - labelReach >= tileArea.right || top >= tileArea.bottom || rect.right - x + labelReach <= tileArea.left ||
-            rect.bottom - y <= tileArea.top)
+        if (left - labelReach >= tileArea.right || top >= tileArea.bottom || right + labelReach <= tileArea.left ||
+            bottom <= tileArea.top)
             continue;
         const PreparedCity& p = Prepare(*city);
-        if (!buffer->Lock(cIGZBuffer::kLockWrite)) continue;
-        destination = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
-        for (const PreparedCity::Run& run : p.runs) {
-            const int ty = top + run.y;
-            if (ty < tileArea.top || ty >= tileArea.bottom) continue;
-            const int x0 = std::max(left + run.x0, tileArea.left), x1 = std::min(left + run.x1, tileArea.right);
-            if (x0 >= x1) continue;
-            const std::uint32_t* from = &p.pixels[std::size_t(run.y) * p.width + std::size_t(x0 - left)];
-            auto* to = reinterpret_cast<std::uint32_t*>(destination + static_cast<std::size_t>(ty) * destinationPitch) + x0;
-            if (run.opaque) {
-                std::memcpy(to, from, std::size_t(x1 - x0) * 4);
-                continue;
-            }
-            for (int col = x0; col < x1; ++col, ++from, ++to) {
-                const std::uint32_t src = *from, a = src >> 24;
-                if (a == 0) continue;
-                const std::uint32_t back = *to, keep = 0xffu - a;
-                std::uint32_t out = 0xff000000u;
-                for (int shift = 0; shift <= 16; shift += 8) {
-                    const std::uint32_t v = ((((back >> shift) & 0xff) * keep + 0x80) >> 8) + ((src >> shift) & 0xff);
-                    out |= std::min<std::uint32_t>(v, 0xff) << shift;
-                }
-                *to = out;
-            }
-        }
-        buffer->Unlock(cIGZBuffer::kLockWrite);
+        BlitPremultipliedRuns(buffer, tileArea, left, top, p.width, p.pixels, p.runs);
     }
     // Then, over every picture, each visible city's labels and, in a map mode other than 0, its icons (airports, seaports)
     // through a draw context: white modulation, alpha blending, each centred on its point.
@@ -432,9 +611,10 @@ void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x
     for (cSC4RegionViewCity* city : cities_) {
         if (!city || !city->image) continue;
         cRZRect rect;
-        GetRegionScreenRect(*city, rect);
-        const int left = rect.left - x, top = rect.top - y;
-        if (rect.right - x <= tileArea.left || left >= tileArea.right || rect.bottom - y <= tileArea.top || top >= tileArea.bottom) continue;
+        GetRegionPlayfieldRect(*city, rect);
+        const int left = rect.left - scrollX_ - x, top = rect.top - scrollY_ - y;
+        const int right = rect.right - scrollX_ - x, bottom = rect.bottom - scrollY_ - y;
+        if (right <= tileArea.left || left >= tileArea.right || bottom <= tileArea.top || top >= tileArea.bottom) continue;
         IRegionViewHost* host = RegionViewHost();
         if (!host || !host->FindRegionalCity(regionIndex_, city->x, city->z)) continue;
         DrawCityLabel(buffer, *city, left, top);
@@ -462,10 +642,11 @@ void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x
     // Last, the selected city: the mask's green (the select spans) tints the tile toward the second colour by its weight.
     if (selected_ && !selected_->selectSpans.empty() && selected_->image) {
         cRZRect rect;
-        GetRegionScreenRect(*selected_, rect);
-        const int left = rect.left - x, top = rect.top - y;
+        GetRegionPlayfieldRect(*selected_, rect);
+        const int left = rect.left - scrollX_ - x, top = rect.top - scrollY_ - y;
         const int clipLeft = std::max(left, tileArea.left), clipTop = std::max(top, tileArea.top);
-        const int clipRight = std::min(rect.right - x, tileArea.right), clipBottom = std::min(rect.bottom - y, tileArea.bottom);
+        const int clipRight = std::min(rect.right - scrollX_ - x, tileArea.right);
+        const int clipBottom = std::min(rect.bottom - scrollY_ - y, tileArea.bottom);
         if (clipRight > clipLeft && clipBottom > clipTop && buffer->Lock(cIGZBuffer::kLockWrite)) {
             auto* bits = static_cast<std::uint8_t*>(buffer->GetColorSurfaceBits());
             const std::uint32_t c = labelColour2_;
@@ -480,15 +661,7 @@ void cSC4WinRegionView::RenderTile(cIGZBuffer* buffer, int x, int y) {   // @ 0x
                 for (int tx = std::max(x0, clipLeft); tx < std::min(x1, clipRight); ++tx) {
                     const std::size_t at = weights + static_cast<std::size_t>(tx - x0);
                     if (at >= spans.size()) break;
-                    const int weight = static_cast<int>(spans[at]);
-                    if (weight == 0) continue;
-                    std::uint32_t& px = row[tx];
-                    std::uint32_t out = px & 0xff000000u;
-                    for (int shift = 0; shift <= 16; shift += 8) {
-                        const int pc = int((px >> shift) & 0xff), sc = int((c >> shift) & 0xff);
-                        out |= std::uint32_t(std::uint8_t(pc + ((sc - pc) * weight + 0x80 >> 8))) << shift;
-                    }
-                    px = out;
+                    TintSelectionBox(row[tx], c, static_cast<int>(spans[at]));
                 }
             }
             buffer->Unlock(cIGZBuffer::kLockWrite);
@@ -521,7 +694,7 @@ void cSC4WinRegionView::DrawCityLabel(cIGZBuffer* buffer, const cSC4RegionViewCi
     if (!tutorial && !regional->GetEstablished()) return;
     if (&city == selected_ && !alwaysLabels_) return;
     if (!tutorial && !labels_) return;
-    const std::uint32_t sizeStep = static_cast<std::uint32_t>(city.size) * 2;
+    const std::uint32_t sizeStep = static_cast<std::uint32_t>(std::min<int>(city.size, 2)) * 2;
     cIGZFont* nameFont = host->LabelFont(0x8a8cc984u - sizeStep);
     cIGZFont* mayorFont = host->LabelFont(0x8a8cc985u - sizeStep);
     if (!nameFont || !mayorFont) {
@@ -559,30 +732,35 @@ void cSC4WinRegionView::DrawCityLabel(cIGZBuffer* buffer, const cSC4RegionViewCi
 
 void cSC4WinRegionView::GetRegionScreenRect(const cSC4RegionViewCity& city, cRZRect& out) const {   // @ 0x10075dae2
     const float fx = std::floor(city.mapX);
-    out.left = static_cast<int>(fx - static_cast<float>(scrollX_));
     const float fy = std::floor(city.mapY);
     const std::uint32_t height = city.image ? city.image->Height() : 0;
-    out.top = static_cast<int>((fy - static_cast<float>(scrollY_)) - static_cast<float>(height));
+    const float topWorld = fy - static_cast<float>(height);
     const cRZRect* area = city.image ? city.image->GetBufferArea() : nullptr;
     const int width = area ? area->right - area->left : 0;
     const int areaHeight = area ? area->bottom - area->top : 0;
-    out.right = out.left + width;
-    out.bottom = out.top + areaHeight;
+    if (std::fabs(zoom_ - 1.0f) < 1e-5f) {
+        out.left = static_cast<int>(fx - static_cast<float>(scrollX_));
+        out.top = static_cast<int>(topWorld - static_cast<float>(scrollY_));
+        out.right = out.left + width;
+        out.bottom = out.top + areaHeight;
+        return;
+    }
+    out.left = static_cast<int>(std::floor((fx - static_cast<float>(scrollX_)) * zoom_));
+    out.top = static_cast<int>(std::floor((topWorld - static_cast<float>(scrollY_)) * zoom_));
+    out.right = static_cast<int>(std::floor((fx + static_cast<float>(width) - static_cast<float>(scrollX_)) * zoom_));
+    out.bottom = static_cast<int>(std::floor((topWorld + static_cast<float>(areaHeight) - static_cast<float>(scrollY_)) * zoom_));
 }
 
 void cSC4WinRegionView::GetRegionPlayfieldRect(const cSC4RegionViewCity& city, cRZRect& out) const {   // @ 0x10075ddc0
     const float fx = std::floor(city.mapX);
-    out.left = static_cast<int>(fx - static_cast<float>(scrollX_));
     const float fy = std::floor(city.mapY);
     const std::uint32_t height = city.image ? city.image->Height() : 0;
-    int top = static_cast<int>((fy - static_cast<float>(scrollY_)) - static_cast<float>(height));
-    const int left = out.left;
-    out.left = left + scrollX_;
-    out.top = top + scrollY_;
     const cRZRect* area = city.image ? city.image->GetBufferArea() : nullptr;
     const int width = area ? area->right - area->left : 0;
     const int areaHeight = area ? area->bottom - area->top : 0;
-    out.right = left + scrollX_ + width;
+    out.left = static_cast<int>(fx);
+    out.top = static_cast<int>(fy - static_cast<float>(height));
+    out.right = out.left + width;
     out.bottom = out.top + areaHeight;
 }
 
@@ -591,13 +769,19 @@ void cSC4WinRegionView::GetRegionPlayfieldRect(const cSC4RegionViewCity& city, c
 // ===================================================================================================================
 
 cSC4RegionViewCity* cSC4WinRegionView::GetCityAtPoint(int x, int y) {   // @ 0x10075db8a
+    const bool scaled = std::fabs(zoom_ - 1.0f) >= 1e-5f;
+    const int worldX = scaled ? static_cast<int>(std::floor(static_cast<float>(scrollX_) + static_cast<float>(x) / zoom_)) : x;
+    const int worldY = scaled ? static_cast<int>(std::floor(static_cast<float>(scrollY_) + static_cast<float>(y) / zoom_)) : y;
     for (std::size_t index = cities_.size(); index > 0; --index) {   // last city first (topmost)
         cSC4RegionViewCity* city = cities_[index - 1];
         if (!city || !city->image) continue;
-        const int relX = x - static_cast<int>(std::floor(city->mapX) - static_cast<float>(scrollX_));
+        const int relX = scaled
+            ? worldX - static_cast<int>(std::floor(city->mapX))
+            : x - static_cast<int>(std::floor(city->mapX) - static_cast<float>(scrollX_));
         const std::uint32_t height = city->image->Height();
-        const int relY = y - static_cast<int>((std::floor(city->mapY) - static_cast<float>(scrollY_)) -
-                                              static_cast<float>(height));
+        const int relY = scaled
+            ? worldY - static_cast<int>(std::floor(city->mapY) - static_cast<float>(height))
+            : y - static_cast<int>((std::floor(city->mapY) - static_cast<float>(scrollY_)) - static_cast<float>(height));
         const cRZRect* area = city->image->GetBufferArea();
         if (area->left > relX || relX >= area->right) continue;
         if (area->top > relY || relY >= area->bottom) continue;
@@ -664,14 +848,20 @@ void cSC4WinRegionView::SetScrollPos(int x, int y) {   // @ 0x10075d9dc
     scrollX_ = x;
     scrollY_ = y;
     for (cSC4RegionViewCity* city : cities_) {
-        if (!city || !city->signpost) continue;
-        cRZRect rect;
-        GetRegionScreenRect(*city, rect);
-        cIGZWin* signpost = city->signpost;
-        signpost->GZWinMoveTo((rect.right + rect.left) / 2 - signpost->GetW() / 2,
-                              (rect.bottom + rect.top) / 2 - signpost->GetH());
+        if (city && city->signpost) PositionSignpost(*city);
     }
     if (canvas_) canvas_->ScrollTo(scrollX_, scrollY_);
+}
+
+void cSC4WinRegionView::SetZoom(float zoom) {
+    const float clamped = std::clamp(zoom, 0.02f, 1.0f);
+    if (std::fabs(zoom_ - clamped) < 1e-5f) return;
+    zoom_ = clamped;
+    for (cSC4RegionViewCity* city : cities_) {
+        if (city && city->signpost) PositionSignpost(*city);
+    }
+    if (canvas_) canvas_->SetZoom(zoom_);
+    if (IRegionViewHost* host = RegionViewHost()) host->InvalidateRenderer();
 }
 
 void cSC4WinRegionView::SetSignpostType(std::uint32_t type, std::uint32_t sub) {   // @ 0x10075de92

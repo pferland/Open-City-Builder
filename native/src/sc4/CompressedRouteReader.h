@@ -42,6 +42,7 @@ private:
     std::uint8_t stepIndex_ = 0;                        // +9
     std::uint8_t packed_ = 0;                           // +0xa
     bool done_ = true;                                  // +0xb
+    bool wideCoords_ = false;                           // set when header token carries 0x80 (16-bit LE coordinates)
     CompressedRouteCell next_;                          // +0xc..+0x15
 };
 

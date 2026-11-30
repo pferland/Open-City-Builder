@@ -129,14 +129,17 @@ bool cSC4WinRegionClouds::GZPaint() {
             it = clouds_.erase(it);
             continue;
         }
-        const std::uint32_t color = (static_cast<std::uint32_t>(it->opacity) << 24) | 0x00ffffffu;
+        const float alphaScale = std::clamp(zoom_ * 1.4f, 0.25f, 1.0f);
+        const std::uint32_t opacity = static_cast<std::uint32_t>(static_cast<float>(it->opacity) * alphaScale + 0.5f);
+        const std::uint32_t color = (opacity << 24) | 0x00ffffffu;
         for (auto& v : verts) v.color = color;
-        const float x = it->x - static_cast<float>(offset_.x);
-        const float y = it->y - static_cast<float>(offset_.y);
-        verts[0].x = x;                 verts[0].y = y;
-        verts[1].x = x + kCloudSize;    verts[1].y = y;
-        verts[2].x = x;                 verts[2].y = y + kCloudSize;
-        verts[3].x = x + kCloudSize;    verts[3].y = y + kCloudSize;
+        const float x = (it->x - static_cast<float>(offset_.x)) * zoom_;
+        const float y = (it->y - static_cast<float>(offset_.y)) * zoom_;
+        const float size = kCloudSize * zoom_;
+        verts[0].x = x;         verts[0].y = y;
+        verts[1].x = x + size;  verts[1].y = y;
+        verts[2].x = x;         verts[2].y = y + size;
+        verts[3].x = x + size;  verts[3].y = y + size;
         device->SetTexture(textures_[it->texture]->TextureHandle(), 0);
         device->SetTextureState(0, 0, 1);
         device->SetTextureState(0, 1, 1);

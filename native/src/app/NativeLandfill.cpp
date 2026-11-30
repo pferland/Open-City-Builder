@@ -405,8 +405,8 @@ public:
         if (!o) return;
         LotBaseTextureSpecification spec;
         spec.textureId = 0x1005;
-        spec.cellX = static_cast<std::uint8_t>(x);
-        spec.cellZ = static_cast<std::uint8_t>(z);
+        spec.cellX = static_cast<std::uint16_t>(x);
+        spec.cellZ = static_cast<std::uint16_t>(z);
         spec.rotation = 0;
         spec.flip = 0;
         spec.red = spec.green = spec.blue = 0xff;

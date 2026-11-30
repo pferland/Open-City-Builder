@@ -296,10 +296,12 @@ bool cSC43DRender::Init() {
     if (initialized_) return true;
     if (!mbStaticInitialized) StaticInit(nullptr);
 
+    const float scale = std::max(static_cast<float>(mapScaleFactor_),
+                                 std::max(citySizeX_, citySizeZ_) / kDefaultCitySize);
     quadGrid_ = CreateQuadGrid();
     for (int i = 0; i < 4; ++i) {
-        fixedViewToContainerX_[i] = static_cast<float>(mapScaleFactor_) * kFVToCXBase[i];
-        fixedViewToContainerY_[i] = static_cast<float>(mapScaleFactor_) * kFVToCYBase[i];
+        fixedViewToContainerX_[i] = scale * kFVToCXBase[i];
+        fixedViewToContainerY_[i] = scale * kFVToCYBase[i];
     }
 
     // SL::spRenderProperties: the port host supplies the set; Init takes its own reference (0x1007601e2).
@@ -370,10 +372,12 @@ bool cSC43DRender::Init() {
 
 SC4QuadGrid* cSC43DRender::CreateQuadGrid() {
     // 0x1007604c2
-    const float size = static_cast<float>(mapScaleFactor_) * 8192.0f;
+    const float scale = std::max(static_cast<float>(mapScaleFactor_),
+                                 std::max(citySizeX_, citySizeZ_) / kDefaultCitySize);
+    const float size = scale * 8192.0f;
     unknown190_ = size;   // +0x190, the same value the original caches
     SC4QuadGrid* grid = new SC4QuadGrid(1.0f, 1.0f);
-    grid->SetSize(size, static_cast<float>(mapScaleFactor_) * 32.0f);
+    grid->SetSize(size, scale * 32.0f);
     return grid;
 }
 
@@ -3374,6 +3378,16 @@ bool cSC43DRender::DoMessage(cIGZMessage2* message) {
         if (host && host->CitySize(sizeX, sizeZ)) {
             citySizeX_ = sizeX;
             citySizeZ_ = sizeZ;
+            const float scale = std::max(static_cast<float>(mapScaleFactor_),
+                                         std::max(citySizeX_, citySizeZ_) / kDefaultCitySize);
+            for (int i = 0; i < 4; ++i) {
+                fixedViewToContainerX_[i] = scale * kFVToCXBase[i];
+                fixedViewToContainerY_[i] = scale * kFVToCYBase[i];
+            }
+            if (quadGrid_ && quadGrid_->ElementCount() == 0 && unknown190_ < scale * 8192.0f) {
+                delete quadGrid_;
+                quadGrid_ = CreateQuadGrid();
+            }
             if (viewUtilities_) viewUtilities_->SetCitySize(sizeX, sizeZ);
         }
         UpdateVisibleTerrainMetrics();

@@ -124,7 +124,7 @@ public:
 class cSC4City final : public cISC4City, public cIGZSerializable {
 public:
     enum DifficultyLevel : std::uint32_t { kDifficultyEasy = 0, kDifficultyMedium = 1, kDifficultyHard = 2 };
-    enum CitySizeType : int { kSizeSmall = 0, kSizeMedium = 1, kSizeLarge = 2 };
+    enum CitySizeType : int { kSizeSmall = 0, kSizeMedium = 1, kSizeLarge = 2, kSizeXL = 3, kSizeXXL = 4 };
 
     explicit cSC4City(ICityHost* host);
     ~cSC4City();
@@ -172,7 +172,15 @@ public:
     int GetWorldHemisphere() const { return 2 - (worldLatitude_ > 0.0f ? 1 : 0); }   // 1 north, 2 south
 
     // geometry (cells are 16 m; only SetSize before Init)
-    int GetCitySizeType() const { return cellCountX_ == 0x40 ? kSizeSmall : (cellCountX_ == 0x80 ? kSizeMedium : kSizeLarge); }
+    int GetCitySizeType() const {
+        if (cellCountX_ == 0x40) return kSizeSmall;
+        if (cellCountX_ == 0x80) return kSizeMedium;
+        if (cellCountX_ == 0x100) return kSizeLarge;
+        if (cellCountX_ == 0x200) return kSizeXL;
+        if (cellCountX_ >= 0x400) return kSizeXXL;
+        return kSizeLarge;
+    }
+    int GetCitySizeCode() const { return GetCitySizeType(); }
     bool SetSize(float sizeX, float sizeZ);
     float SizeX() const { return sizeX_; }
     float SizeZ() const { return sizeZ_; }

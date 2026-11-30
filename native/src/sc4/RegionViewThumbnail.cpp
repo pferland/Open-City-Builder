@@ -2,6 +2,7 @@
 #include "sc4/RegionViewThumbnail.h"
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 #include "gz/GimexFactory.h"
@@ -78,6 +79,67 @@ void PopView(IRegionViewThumbnailHost& host, std::uint32_t view) {
 void ReleaseAll(cIGZBuffer* (&buffers)[4]) {
     for (int i = 3; i >= 0; --i)
         if (buffers[i]) buffers[i]->Release();
+}
+
+cIGZBuffer* UpscaleBufferBilinear(IThumbnailBufferSource* source, cIGZBuffer* src, int scale) {
+    if (!src || scale <= 1) return nullptr;
+    if (!src->Lock(Flags(0x8040))) return nullptr;
+    const cRZRect* area = src->GetBufferArea();
+    const int sw = area->right - area->left, sh = area->bottom - area->top;
+    if (sw <= 0 || sh <= 0) {
+        src->Unlock(Flags(0x8040));
+        return nullptr;
+    }
+    const int dw = sw * scale, dh = sh * scale;
+    cIGZBuffer* dst = nullptr;
+    if (source) {
+        if (!source->CreateBuffer(&dst) || !dst) {
+            src->Unlock(Flags(0x8040));
+            return nullptr;
+        }
+    } else {
+        dst = new cGZBuffer();
+        dst->AddRef();
+    }
+    if (!dst->Init(static_cast<std::uint32_t>(dw), static_cast<std::uint32_t>(dh),
+                   cGZBufferColorType{kBufferColorARGB8888, 0x20}) ||
+        !dst->Lock(Flags(0x8010))) {
+        src->Unlock(Flags(0x8040));
+        dst->Release();
+        return nullptr;
+    }
+    for (int y = 0; y < dh; ++y) {
+        const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(scale) - 0.5f;
+        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+        const int y1 = std::min(y0 + 1, sh - 1);
+        const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+        for (int x = 0; x < dw; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(scale) - 0.5f;
+            const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+            const int x1 = std::min(x0 + 1, sw - 1);
+            const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+            const std::uint32_t p00 = src->GetPixel(static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y0));
+            const std::uint32_t p10 = src->GetPixel(static_cast<std::uint32_t>(x1), static_cast<std::uint32_t>(y0));
+            const std::uint32_t p01 = src->GetPixel(static_cast<std::uint32_t>(x0), static_cast<std::uint32_t>(y1));
+            const std::uint32_t p11 = src->GetPixel(static_cast<std::uint32_t>(x1), static_cast<std::uint32_t>(y1));
+            std::uint32_t outPx = 0;
+            for (int shift = 0; shift <= 24; shift += 8) {
+                const float c00 = static_cast<float>((p00 >> shift) & 0xffu);
+                const float c10 = static_cast<float>((p10 >> shift) & 0xffu);
+                const float c01 = static_cast<float>((p01 >> shift) & 0xffu);
+                const float c11 = static_cast<float>((p11 >> shift) & 0xffu);
+                const float top = c00 + (c10 - c00) * tx;
+                const float bot = c01 + (c11 - c01) * tx;
+                const std::uint32_t v =
+                    static_cast<std::uint32_t>(std::clamp(static_cast<int>(top + (bot - top) * ty + 0.5f), 0, 255));
+                outPx |= (v << shift);
+            }
+            dst->SetPixel(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), outPx);
+        }
+    }
+    dst->Unlock(Flags(0x8010));
+    src->Unlock(Flags(0x8040));
+    return dst;
 }
 }  // namespace
 
@@ -197,10 +259,20 @@ bool SC4WriteCityRegionViewThumbnails(cIGZPersistDBSegment* segment, cIGZBuffer*
 
 // i386 0x001578a4
 bool SC4WriteDefaultCityRegionViewThumbnail(cIGZPersistDBSegment* segment, int citySizeType) {
-    cSLBuffer image(cGZPersistResourceKey{kStockPictureType, kStockPictureGroup, kARGBInstanceIds[citySizeType]}, kBufferColorARGB8888, false);
-    cSLBuffer mask(cGZPersistResourceKey{kStockPictureType, kStockPictureGroup, kMaskInstanceIds[citySizeType]}, kBufferColorARGB8888, false);
+    const int baseSize = std::clamp(citySizeType, 0, 2);
+    const int scale = citySizeType >= 3 ? (1 << (std::min(citySizeType, 4) - 2)) : 1;
+    cSLBuffer image(cGZPersistResourceKey{kStockPictureType, kStockPictureGroup, kARGBInstanceIds[baseSize]}, kBufferColorARGB8888, false);
+    cSLBuffer mask(cGZPersistResourceKey{kStockPictureType, kStockPictureGroup, kMaskInstanceIds[baseSize]}, kBufferColorARGB8888, false);
     if (!image.GetBuffer() || !mask.GetBuffer()) return false;
-    return SC4WriteCityRegionViewThumbnails(segment, image.GetBuffer(), mask.GetBuffer(), nullptr, nullptr);
+    if (scale <= 1)
+        return SC4WriteCityRegionViewThumbnails(segment, image.GetBuffer(), mask.GetBuffer(), nullptr, nullptr);
+    cIGZBuffer* scaledImage = UpscaleBufferBilinear(nullptr, image.GetBuffer(), scale);
+    cIGZBuffer* scaledMask = scaledImage ? UpscaleBufferBilinear(nullptr, mask.GetBuffer(), scale) : nullptr;
+    const bool ok = scaledImage && scaledMask &&
+                    SC4WriteCityRegionViewThumbnails(segment, scaledImage, scaledMask, nullptr, nullptr);
+    if (scaledMask) scaledMask->Release();
+    if (scaledImage) scaledImage->Release();
+    return ok;
 }
 
 // i386 0x0015856e
@@ -229,6 +301,8 @@ bool SC4WriteCityRegionViewThumbnail(cIGZPersistDBSegment* segment, IRegionViewT
     view->GetCurrentViewFilterInfo(savedFilter);
     const cS3DVector3 savedTarget = camera->ViewTarget();
     const float savedMagnification = camera->GetCustomMagnification();
+    const float savedDevicePixelScale = cSC4CameraControl::DevicePixelScale();
+    cSC4CameraControl::SetDevicePixelScale(1.0f);
     bool savedBackgroundVisible = false;
     cIGZBuffer* savedBackground = renderer->GetBackgroundPicture(&savedBackgroundVisible);
     if (savedBackground) savedBackground->AddRef();
@@ -275,14 +349,18 @@ bool SC4WriteCityRegionViewThumbnail(cIGZPersistDBSegment* segment, IRegionViewT
         filter->Release();
 
         const cS3DVector3 center{city->SizeX() * 0.5f, 0.0f, city->SizeZ() * 0.5f};
-        camera->SetCustomMagnification(0.25f);
+        const int size = city->GetCitySizeType();
+        const int baseSize = std::clamp(size, 0, 2);
+        const int scale = size >= 3 ? (1 << (std::min(size, 4) - 2)) : 1;
+        // Extended cities (> 256 cells) zoom out by 4/edge so the whole city fits inside the viewport, then upscale
+        // the cropped 512-px capture by `scale` to match Region View's 1024-px / 2048-px isometric diamond.
+        camera->SetCustomMagnification(0.25f / static_cast<float>(scale));
         camera->SetViewTargetPosition(center);
         Pump(host);
-        const int size = city->GetCitySizeType();
-        const unsigned long height = static_cast<unsigned long>(utilities->ViewportHeight() / 2 + kSnapshotPixelBottomHeights[size]);
+        const unsigned long height = static_cast<unsigned long>(utilities->ViewportHeight() / 2 + kSnapshotPixelBottomHeights[baseSize]);
         const int halfWidth = utilities->ViewportWidth() / 2;
-        const int right = halfWidth + 1 + static_cast<int>(kSnapshotPixelWidths[size] >> 1);
-        const int left = halfWidth - static_cast<int>(kSnapshotPixelWidths[size] >> 1) - 1;
+        const int right = halfWidth + 1 + static_cast<int>(kSnapshotPixelWidths[baseSize] >> 1);
+        const int left = halfWidth - static_cast<int>(kSnapshotPixelWidths[baseSize] >> 1) - 1;
         const unsigned long width = static_cast<unsigned long>(right - left);
         cIGZBuffer* images[4] = {};
         cIGZBuffer* masks[4] = {};
@@ -332,6 +410,19 @@ bool SC4WriteCityRegionViewThumbnail(cIGZPersistDBSegment* segment, IRegionViewT
                         replace(layerMask);
                     }
                 }
+                if (scale > 1) {
+                    auto upscale = [&](cIGZBuffer*& buffer) {
+                        if (!buffer) return;
+                        if (cIGZBuffer* scaled = UpscaleBufferBilinear(&host, buffer, scale)) {
+                            buffer->Release();
+                            buffer = scaled;
+                        }
+                    };
+                    upscale(image);
+                    upscale(mask);
+                    upscale(layerImage);
+                    upscale(layerMask);
+                }
                 written = SC4WriteCityRegionViewThumbnails(segment, image, mask, layerImage, layerMask);
             }
             if (layerMask) layerMask->Release();
@@ -351,6 +442,7 @@ bool SC4WriteCityRegionViewThumbnail(cIGZPersistDBSegment* segment, IRegionViewT
     terrainView->SetWaterGlareStatus(savedWaterGlare);
     renderer->SetBackgroundPicture(savedBackground, savedBackgroundVisible);
     camera->SetViewTargetPosition(savedTarget);
+    cSC4CameraControl::SetDevicePixelScale(savedDevicePixelScale);
     camera->SetCustomMagnification(savedMagnification);
     view->SetCurrentViewLevelInfo(savedLevel);
     view->SetCurrentViewFilterInfo(savedFilter);

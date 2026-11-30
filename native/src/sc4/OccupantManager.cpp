@@ -20,7 +20,6 @@ int RoundMagic(float v) {
     std::memcpy(&bits, &biased, sizeof bits);
     return bits - 0x4b400000;
 }
-int ClampCell(int v) { return v < 0 ? 0 : (v > kWorldCells - 1 ? kWorldCells - 1 : v); }
 }  // namespace
 
 // ---- filters ---------------------------------------------------------------------------------------
@@ -125,7 +124,8 @@ bool cSC4OccupantManager::Init() {
             filter_->AddRef();
         }
         if (grid_.empty()) {
-            grid_.assign(kWorldCells, std::vector<Cell*>(kWorldCells, nullptr));
+            grid_.assign(static_cast<std::size_t>(worldCellsX_),
+                         std::vector<Cell*>(static_cast<std::size_t>(worldCellsZ_), nullptr));
         } else {   // grid came from a save: let every occupant (re)initialise
             IterateOccupants(&InitOccupantCallback, this, nullptr, nullptr, std::uint32_t{0});
         }
@@ -153,6 +153,8 @@ bool cSC4OccupantManager::SetCitySize(float x, float z) {
     sizeZ_ = z;
     cellsX_ = static_cast<int>(x * 0.015625f);
     cellsZ_ = static_cast<int>(z * 0.015625f);
+    worldCellsX_ = std::max(kWorldCells, cellsX_ + 0x80);
+    worldCellsZ_ = std::max(kWorldCells, cellsZ_ + 0x80);
     standardX_ = static_cast<int>(x * 0.0625f);
     standardZ_ = static_cast<int>(z * 0.0625f);
     return true;
@@ -222,21 +224,22 @@ void cSC4OccupantManager::PositionToStandardCityCell(float px, float pz, int& x,
 
 // ---- grid access ----------------------------------------------------------------------------------------
 cSC4OccupantManager::Cell* cSC4OccupantManager::CellAt(int x, int z) const {
-    if (x < 0 || z < 0 || x >= static_cast<int>(grid_.size()) || z >= kWorldCells) return nullptr;
+    if (x < 0 || z < 0 || x >= static_cast<int>(grid_.size()) || z >= static_cast<int>(grid_[x].size())) return nullptr;
     return grid_[x][z];
 }
 
 cSC4OccupantManager::Cell* cSC4OccupantManager::CellAtClamped(int x, int z, bool create) {
     if (grid_.empty()) return nullptr;
-    x = ClampCell(x);
-    z = ClampCell(z);
+    x = ClampCellX(x);
+    z = ClampCellZ(z);
     Cell*& cell = grid_[x][z];
     if (!cell && create) cell = new Cell();
     return cell;
 }
 
 bool cSC4OccupantManager::IsCellEmpty(int x, int z) const {
-    if (static_cast<unsigned>(x) >= kWorldCells || static_cast<unsigned>(z) >= kWorldCells) return true;
+    if (static_cast<unsigned>(x) >= static_cast<unsigned>(worldCellsX_) ||
+        static_cast<unsigned>(z) >= static_cast<unsigned>(worldCellsZ_)) return true;
     const Cell* cell = CellAt(x, z);
     return !cell || cell->empty();
 }
@@ -258,21 +261,21 @@ void cSC4OccupantManager::EraseFromCell(int x, int z, cISC4Occupant* occupant) {
 
 // Occupant bounding cells: the box is inset by 0.1 when wider than one metre so edge-touching boxes
 // do not spill into the neighbouring cell.
-void cSC4OccupantManager::ComputeCells(cISC4Occupant* occupant, std::uint8_t cells[4]) const {
+void cSC4OccupantManager::ComputeCells(cISC4Occupant* occupant, std::uint16_t cells[4]) const {
     float lo[3], hi[3];
     occupant->GetBoundingBox(lo, hi);
     if (1.0f < hi[0] - lo[0]) { lo[0] = lo[0] + 0.1f; hi[0] = hi[0] + -0.1f; }
     if (1.0f < hi[2] - lo[2]) { lo[2] = lo[2] + 0.1f; hi[2] = hi[2] + -0.1f; }
     int x, z;
     PositionToWorldCell(lo[0], lo[2], x, z);
-    cells[0] = static_cast<std::uint8_t>(x);
-    cells[1] = static_cast<std::uint8_t>(z);
+    cells[0] = static_cast<std::uint16_t>(ClampCellX(x));
+    cells[1] = static_cast<std::uint16_t>(ClampCellZ(z));
     PositionToWorldCell(hi[0], hi[2], x, z);
-    cells[2] = static_cast<std::uint8_t>(x);
-    cells[3] = static_cast<std::uint8_t>(z);
+    cells[2] = static_cast<std::uint16_t>(ClampCellX(x));
+    cells[3] = static_cast<std::uint16_t>(ClampCellZ(z));
 }
 
-static std::uintptr_t Tagged(cISC4Occupant* o, const std::uint8_t c[4]) {
+static std::uintptr_t Tagged(cISC4Occupant* o, const std::uint16_t c[4]) {
     const bool single = c[0] >= c[2] && c[3] <= c[1];
     return reinterpret_cast<std::uintptr_t>(o) + (single ? 1 : 0);
 }
@@ -288,9 +291,9 @@ bool cSC4OccupantManager::InsertOccupant(cISC4Occupant* occupant, std::uint32_t 
         occupant->Release();
         return false;
     }
-    std::uint8_t cells[4];
+    std::uint16_t cells[4];
     ComputeCells(occupant, cells);
-    occupant->SetOccupantManagerBBox(cells);
+    occupant->SetOccupantManagerBBox16(cells);
     const std::uintptr_t tagged = Tagged(occupant, cells);
     bool checkDuplicate = true;
     for (int x = cells[0]; x <= cells[2]; ++x) {
@@ -322,8 +325,8 @@ bool cSC4OccupantManager::RemoveOccupant(cISC4Occupant* occupant, bool shutdown,
     bool removed = false;
     if (occupant->IsFlagSet(1)) {
         std::unique_lock<std::recursive_mutex> lock(mutex_);
-        std::uint8_t cells[4];
-        if (occupant->AsPropertyHolder() && occupant->GetOccupantManagerBBox(cells)) {
+        std::uint16_t cells[4];
+        if (occupant->AsPropertyHolder() && occupant->GetOccupantManagerBBox16(cells)) {
             for (int x = cells[0]; x <= cells[2]; ++x)
                 for (int z = cells[1]; z <= cells[3]; ++z) EraseFromCell(x, z, occupant);
             removed = true;
@@ -355,7 +358,7 @@ bool cSC4OccupantManager::RemoveOccupants(cISC4OccupantFilter* filter, bool shut
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         for (int x = 0; x < static_cast<int>(grid_.size()); ++x) {
-            for (int z = 0; z < kWorldCells; ++z) {
+            for (int z = 0; z < static_cast<int>(grid_[x].size()); ++z) {
                 Cell* cell = grid_[x][z];
                 if (!cell) continue;
                 std::vector<cISC4Occupant*> matches;
@@ -364,8 +367,8 @@ bool cSC4OccupantManager::RemoveOccupants(cISC4OccupantFilter* filter, bool shut
                     if (PassesFilter(filter, o)) matches.push_back(o);
                 }
                 for (cISC4Occupant* o : matches) {
-                    std::uint8_t cells[4];
-                    if (o->AsPropertyHolder() && o->GetOccupantManagerBBox(cells)) {
+                    std::uint16_t cells[4];
+                    if (o->AsPropertyHolder() && o->GetOccupantManagerBBox16(cells)) {
                         for (int cx = cells[0]; cx <= cells[2]; ++cx)
                             for (int cz = cells[1]; cz <= cells[3]; ++cz) EraseFromCell(cx, cz, o);
                         removed.push_back(o);
@@ -386,16 +389,16 @@ bool cSC4OccupantManager::RemoveOccupants(cISC4OccupantFilter* filter, bool shut
 bool cSC4OccupantManager::MoveOccupant(cISC4Occupant* occupant, bool post) {
     if (!occupant || !occupant->IsFlagSet(1)) return false;
     std::unique_lock<std::recursive_mutex> lock(mutex_);
-    std::uint8_t old[4];
+    std::uint16_t old[4];
     bool ok = false;
-    if (occupant->AsPropertyHolder() && occupant->GetOccupantManagerBBox(old)) {
-        std::uint8_t now[4];
+    if (occupant->AsPropertyHolder() && occupant->GetOccupantManagerBBox16(old)) {
+        std::uint16_t now[4];
         ComputeCells(occupant, now);
-        occupant->SetOccupantManagerBBox(now);
+        occupant->SetOccupantManagerBBox16(now);
         ok = true;
-        if (std::memcmp(old, now, 4) != 0) {
+        if (std::memcmp(old, now, sizeof(old)) != 0) {
             const std::uintptr_t tagged = Tagged(occupant, now);
-            auto inside = [](int x, int z, const std::uint8_t b[4]) { return x >= b[0] && x <= b[2] && z >= b[1] && z <= b[3]; };
+            auto inside = [](int x, int z, const std::uint16_t b[4]) { return x >= b[0] && x <= b[2] && z >= b[1] && z <= b[3]; };
             for (int x = old[0]; x <= old[2]; ++x)
                 for (int z = old[1]; z <= old[3]; ++z)
                     if (!inside(x, z, now)) EraseFromCell(x, z, occupant);
@@ -418,7 +421,7 @@ bool cSC4OccupantManager::MoveOccupant(cISC4Occupant* occupant, bool post) {
 
 int cSC4OccupantManager::GetBoundingCells(int x, int z, int (*cells)[2], int& count) {
     count = 0;
-    if (static_cast<unsigned>(x - 1) < 0xbe && static_cast<unsigned>(z - 1) < 0xbe) {
+    if (x >= 1 && x < worldCellsX_ - 1 && z >= 1 && z < worldCellsZ_ - 1) {
         static const int kOffsets[8][2] = {{-1, -1}, {-1, 0}, {-1, 1}, {0, -1}, {0, 1}, {1, -1}, {1, 0}, {1, 1}};
         for (const auto& o : kOffsets) {
             cells[count][0] = x + o[0];
@@ -429,7 +432,8 @@ int cSC4OccupantManager::GetBoundingCells(int x, int z, int (*cells)[2], int& co
     }
     for (int cx = x - 1; cx <= x + 1; ++cx) {
         for (int cz = z - 1; cz <= z + 1; ++cz) {
-            if (static_cast<unsigned>(cz) < 0xc0 && static_cast<unsigned>(cx) < 0xc0 && !(cx == x && cz == z)) {
+            if (static_cast<unsigned>(cz) < static_cast<unsigned>(worldCellsZ_) &&
+                static_cast<unsigned>(cx) < static_cast<unsigned>(worldCellsX_) && !(cx == x && cz == z)) {
                 cells[count][0] = cx;
                 cells[count][1] = cz;
                 ++count;
@@ -443,8 +447,8 @@ bool cSC4OccupantManager::FindOccupant(cISC4Occupant* occupant, bool searchAll, 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     int x = 0, z = 0;
     if (occupant->AsPropertyHolder()) {
-        std::uint8_t cells[4];
-        if (occupant->GetOccupantManagerBBox(cells)) {
+        std::uint16_t cells[4];
+        if (occupant->GetOccupantManagerBBox16(cells)) {
             x = cells[0];
             z = cells[1];
         } else {
@@ -460,7 +464,7 @@ bool cSC4OccupantManager::FindOccupant(cISC4Occupant* occupant, bool searchAll, 
     }
     if (!searchAll) return false;
     for (int cx = 0; cx < static_cast<int>(grid_.size()); ++cx) {
-        for (int cz = 0; cz < kWorldCells; ++cz) {
+        for (int cz = 0; cz < static_cast<int>(grid_[cx].size()); ++cz) {
             const Cell* cell = grid_[cx][cz];
             if (!cell) continue;
             for (std::uintptr_t node : *cell) {
@@ -509,7 +513,8 @@ bool cSC4OccupantManager::GetFirstOccupant(cISC4Occupant*& out, int x, int z, st
 
 bool cSC4OccupantManager::GetFirstOccupant(cISC4Occupant*& out, int x, int z, cISC4OccupantFilter* f) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!initialized_ || static_cast<unsigned>(x) >= kWorldCells || static_cast<unsigned>(z) >= kWorldCells) return false;
+    if (!initialized_ || static_cast<unsigned>(x) >= static_cast<unsigned>(worldCellsX_) ||
+        static_cast<unsigned>(z) >= static_cast<unsigned>(worldCellsZ_)) return false;
     const Cell* cell = CellAt(x, z);
     if (!cell) return false;
     for (std::uintptr_t node : *cell) {
@@ -606,7 +611,7 @@ bool cSC4OccupantManager::CollectByBBox(OccupantList& out, const float* min, con
     int x0, z0, x1, z1;
     PositionToWorldCell(minX, minZ, x0, z0);
     PositionToWorldCell(maxX, maxZ, x1, z1);
-    x0 = ClampCell(x0); z0 = ClampCell(z0); x1 = ClampCell(x1); z1 = ClampCell(z1);
+    x0 = ClampCellX(x0); z0 = ClampCellZ(z0); x1 = ClampCellX(x1); z1 = ClampCellZ(z1);
     std::unordered_set<cISC4Occupant*> seen;
     std::uint32_t count = 0;
     auto overlaps = [&](cISC4Occupant* o) {
@@ -649,8 +654,8 @@ bool cSC4OccupantManager::GetOccupantsByOccupantManagerCells(OccupantList& out, 
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!initialized_ || maxCount == 0) return false;
     int x0 = 0x40, z0 = 0x40, x1 = cellsX_ + 0x3f, z1 = cellsZ_ + 0x3f;
-    if (a) { x0 = ClampCell(a[0]); z0 = ClampCell(a[1]); }
-    if (b) { x1 = ClampCell(b[0]); z1 = ClampCell(b[1]); }
+    if (a) { x0 = ClampCellX(a[0]); z0 = ClampCellZ(a[1]); }
+    if (b) { x1 = ClampCellX(b[0]); z1 = ClampCellZ(b[1]); }
     std::unordered_set<cISC4Occupant*> seen;
     const bool single = x0 == x1 && z0 == z1;
     std::uint32_t count = 0;
@@ -772,8 +777,8 @@ bool cSC4OccupantManager::IterateOccupants(OccupantCallback cb, void* ctx, const
     if (!initialized_) return true;
     int x0 = 0x40, z0 = 0x40, x1 = cellsX_ + 0x3f, z1 = cellsZ_ + 0x3f;
     // (sic) the corner arrays are read as x = [0], z = [2], like xyz vectors
-    if (a) { x0 = ClampCell(a[0]); z0 = ClampCell(a[2]); }
-    if (b) { x1 = ClampCell(b[0]); z1 = ClampCell(b[2]); }
+    if (a) { x0 = ClampCellX(a[0]); z0 = ClampCellZ(a[2]); }
+    if (b) { x1 = ClampCellX(b[0]); z1 = ClampCellZ(b[2]); }
     return IterateCells(x0, z0, x1, z1, cb, ctx, f);
 }
 
@@ -838,10 +843,12 @@ bool cSC4OccupantManager::Read(cIGZIStream& stream) {
         for (Cell* cell : column) delete cell;
     grid_.clear();
     grid_.resize(columns);
+    std::uint32_t maxRows = 0;
     std::unordered_set<cISC4Occupant*> seen;
     for (std::uint32_t x = 0; x < columns; ++x) {
         std::uint32_t rows = 0;
         stream.GetUint32(rows);
+        if (rows > maxRows) maxRows = rows;
         grid_[x].assign(rows, nullptr);
         for (std::uint32_t z = 0; z < rows; ++z) {
             std::uint32_t count = 0;
@@ -853,13 +860,15 @@ bool cSC4OccupantManager::Read(cIGZIStream& stream) {
                 void* raw = nullptr;
                 if (!SC4ReadGZSerializable(stream, kGZIID_cISC4Occupant, &raw, false)) continue;
                 auto* o = static_cast<cISC4Occupant*>(raw);
-                std::uint8_t c[4];
-                const bool single = o->GetOccupantManagerBBox(c) && c[0] >= c[2] && c[3] <= c[1];
+                std::uint16_t c[4];
+                const bool single = o->GetOccupantManagerBBox16(c) && c[0] >= c[2] && c[3] <= c[1];
                 cell->push_back(reinterpret_cast<std::uintptr_t>(o) + (single ? 1 : 0));
                 if (!single && !seen.insert(o).second) o->Release();   // already loaded from another cell
             }
         }
     }
+    worldCellsX_ = static_cast<int>(columns) > 0 ? static_cast<int>(columns) : std::max(kWorldCells, cellsX_ + 0x80);
+    worldCellsZ_ = static_cast<int>(maxRows) > 0 ? static_cast<int>(maxRows) : std::max(kWorldCells, cellsZ_ + 0x80);
     return !stream.GetError();
 }
 
@@ -878,8 +887,8 @@ cSC4OccupantManager::Cell* cSC4OccupantManager::GetOccupantList(int x, int z, bo
 
 cSC4OccupantManager::Cell* cSC4OccupantManager::GetOccupantList(cISC4Occupant* occupant, int& x, int& z) {
     if (occupant->AsPropertyHolder()) {
-        std::uint8_t cells[4];
-        if (!occupant->GetOccupantManagerBBox(cells)) {
+        std::uint16_t cells[4];
+        if (!occupant->GetOccupantManagerBBox16(cells)) {
             float lo[3], hi[3];
             occupant->GetBoundingBox(lo, hi);
             if (1.0f < hi[0] - lo[0]) {                 // only the x extent is shrunk here (ComputeCells shrinks z too)

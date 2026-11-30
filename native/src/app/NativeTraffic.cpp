@@ -516,8 +516,10 @@ void NativeTrafficTunnelReport() {
         return;
     }
     std::printf("traffic tunnels: %zu records\n", traffic->TunnelCount());
-    for (int x = 0; x < 256; ++x)
-        for (int z = 0; z < 256; ++z) {
+    const int limitX = std::max(0, traffic->LastCellX() + 1);
+    const int limitZ = std::max(0, traffic->LastCellZ() + 1);
+    for (int x = 0; x < limitX; ++x)
+        for (int z = 0; z < limitZ; ++z) {
             const sc4::cSC4TrafficSimulator::TunnelInfo* tunnel = traffic->TunnelAt(x, z);
             if (!tunnel) continue;
             const sc4::NetworkInfo* here = traffic->GetNetworkInfo(1, x, z);

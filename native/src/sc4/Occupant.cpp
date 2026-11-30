@@ -56,12 +56,18 @@ bool cSC4Occupant::Shutdown() {
 }
 
 bool cSC4Occupant::Write(cIGZOStream& stream) const {
-    stream.SetUint16(4);
+    const bool needsWide = bbox16_[0] != 0xffffu &&
+                           (bbox16_[0] >= 0xffu || bbox16_[1] > 0xffu || bbox16_[2] > 0xffu || bbox16_[3] > 0xffu);
+    stream.SetUint16(needsWide ? 6u : 4u);
     stream.SetUint16(removal_);
     stream.SetUint8(static_cast<std::uint8_t>(GetHighlight()));
     stream.SetUint8(flags_ & 0xdd);
     stream.SetUint32(type_);
-    for (std::uint8_t cell : bbox_) stream.SetUint8(cell);
+    if (needsWide) {
+        for (std::uint16_t cell : bbox16_) stream.SetUint16(cell);
+    } else {
+        for (std::uint8_t cell : bbox_) stream.SetUint8(cell);
+    }
     cSCExemplarPropertyHolder::Write(stream);
     return !stream.GetError();
 }
@@ -69,14 +75,22 @@ bool cSC4Occupant::Write(cIGZOStream& stream) const {
 bool cSC4Occupant::Read(cIGZIStream& stream) {
     std::uint16_t version = 0;
     stream.GetUint16(version);
-    if (version != 4) return false;
+    if (version != 4 && version != 6) return false;
     stream.GetUint16(removal_);
     std::uint8_t highlight = 0;
     stream.GetUint8(highlight);
     state_ = static_cast<std::uint8_t>(highlight << 4 | 2);
     stream.GetUint8(flags_);
     stream.GetUint32(type_);
-    for (std::uint8_t& cell : bbox_) stream.GetUint8(cell);
+    if (version == 6) {
+        std::uint16_t cells[4]{};
+        for (std::uint16_t& cell : cells) stream.GetUint16(cell);
+        SetOccupantManagerBBox16(cells);
+    } else {
+        std::uint8_t cells[4]{};
+        for (std::uint8_t& cell : cells) stream.GetUint8(cell);
+        SetOccupantManagerBBox(cells);
+    }
     cSCExemplarPropertyHolder::Read(stream);
     return !stream.GetError();
 }
@@ -197,7 +211,32 @@ bool cSC4Occupant::GetOccupantManagerBBox(std::uint8_t* cells) const {
     return true;
 }
 
-void cSC4Occupant::SetOccupantManagerBBox(const std::uint8_t* cells) { std::copy(cells, cells + 4, bbox_); }
+void cSC4Occupant::SetOccupantManagerBBox(const std::uint8_t* cells) {
+    std::copy(cells, cells + 4, bbox_);
+    if (cells[0] == 0xff) {
+        bbox16_[0] = 0xffffu;
+        bbox16_[1] = bbox16_[2] = bbox16_[3] = 0;
+    } else {
+        for (int i = 0; i < 4; ++i) bbox16_[i] = cells[i];
+    }
+}
+
+bool cSC4Occupant::GetOccupantManagerBBox16(std::uint16_t* cells) const {
+    if (bbox16_[0] == 0xffffu) return false;
+    std::copy(bbox16_, bbox16_ + 4, cells);
+    return true;
+}
+
+void cSC4Occupant::SetOccupantManagerBBox16(const std::uint16_t* cells) {
+    std::copy(cells, cells + 4, bbox16_);
+    if (cells[0] == 0xffffu) {
+        bbox_[0] = 0xff;
+        bbox_[1] = bbox_[2] = bbox_[3] = 0;
+    } else {
+        bbox_[0] = static_cast<std::uint8_t>(std::min<std::uint16_t>(cells[0], 0xfeu));
+        for (int i = 1; i < 4; ++i) bbox_[i] = static_cast<std::uint8_t>(std::min<std::uint16_t>(cells[i], 0xffu));
+    }
+}
 
 namespace {
 bool GroupsContain(cISCProperty* property, std::uint32_t group) {

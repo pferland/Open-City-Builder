@@ -18,3 +18,4 @@
 *.s3d
 *.dis
 *.trace
+/work

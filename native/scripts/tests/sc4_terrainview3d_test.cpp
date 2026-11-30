@@ -323,6 +323,18 @@ int main() {
     CHECK(cSTETerrainView3D::StaticShutdown());
     CHECK(!cSTETerrainView3D::S().inited && cSTETerrainView3D::S().points.empty());
 
+    // ---- large city terrain size (1024x1024) ---------------------------------------------------------------------------
+    CHECK(cSTETerrainView3D::StaticInit(&host));
+    cSTETerrainView3D::SetTerrainSize(1024, 1024);
+    cSTETerrainView3D::ReadTuningParameters();
+    cSTETerrainView3D::CreateTerrainSizeSpecificDataStructures();
+    CHECK(cSTETerrainView3D::S().vertexCountX == 1025 && cSTETerrainView3D::S().vertexCountZ == 1025);
+    CHECK(cSTETerrainView3D::S().cityEdgeLayerHeights[0].size() == 1025);
+    CHECK(cSTETerrainView3D::S().cityEdgeLayerHeights[1].size() == 1025);
+    cSTETerrainView3D::UpdateBorderHeight(0, 900, 25.0f, 0.0f);
+    CHECK(cSTETerrainView3D::S().borderPoints[0][0][900].y == 25.0f);
+    CHECK(cSTETerrainView3D::StaticShutdown());
+
     std::printf(failures ? "sc4_terrainview3d: %d FAILED\n" : "sc4_terrainview3d: all ok\n", failures);
     return failures ? 1 : 0;
 }

@@ -73,6 +73,7 @@ constexpr std::uint32_t kGZIID_cISC4LotBaseTextureOccupant = 0x097f6d98;
 constexpr std::uint32_t kGZIID_cISC4CellTextureModel = 0xa9e2831d;
 constexpr std::uint32_t kOccupantTypeLotBaseTexture = 0x497f6d9d;
 constexpr std::uint32_t kLotBaseTextureRecordVersion = 2;
+constexpr std::uint32_t kLotBaseTextureWideRecordVersion = 3;
 
 // Occupant flag bits this class reacts to (cSC4Occupant's +0x53 byte).
 constexpr std::uint32_t kLotBaseTextureFlagManaged = 1;   // in the occupant manager (MoveOccupant requires it)
@@ -92,21 +93,20 @@ struct SC4PointInt {
 // cISC4LotBaseTextureOccupant::LotBaseTextureSpecification (0x10 bytes). Field meaning as in the header comment.
 struct LotBaseTextureSpecification {
     std::uint32_t textureId = 0;      // +0
-    std::uint8_t cellX = 0;           // +4
-    std::uint8_t cellZ = 0;           // +5
-    std::uint8_t rotation = 0;        // +6
-    std::uint8_t flip = 0;            // +7
-    std::uint8_t red = 0;             // +8
-    std::uint8_t green = 0;           // +9
-    std::uint8_t blue = 0;            // +10
-    std::uint8_t alpha = 0;           // +11
-    std::uint8_t combineMode = 0;     // +12
-    std::uint8_t frame = 0xff;        // +13
-    // +14..+15: padding in the original, never serialised or copied field by field.
+    std::uint16_t cellX = 0;          // +4
+    std::uint16_t cellZ = 0;          // +6
+    std::uint8_t rotation = 0;        // +8
+    std::uint8_t flip = 0;            // +9
+    std::uint8_t red = 0;             // +10
+    std::uint8_t green = 0;           // +11
+    std::uint8_t blue = 0;            // +12
+    std::uint8_t alpha = 0;           // +13
+    std::uint8_t combineMode = 0;     // +14
+    std::uint8_t frame = 0xff;        // +15
 };
 static_assert(sizeof(LotBaseTextureSpecification) == 0x10, "LotBaseTextureSpecification stride");
-static_assert(offsetof(LotBaseTextureSpecification, alpha) == 0x0b, "spec alpha offset");
-static_assert(offsetof(LotBaseTextureSpecification, frame) == 0x0d, "spec frame offset");
+static_assert(offsetof(LotBaseTextureSpecification, alpha) == 0x0d, "spec alpha offset");
+static_assert(offsetof(LotBaseTextureSpecification, frame) == 0x0f, "spec frame offset");
 
 // cISC4LotBaseTextureOccupant (outer vtable 0x100a6e6d0, iid 0x097f6d98): slots after cIGZUnknown.
 class cISC4LotBaseTextureOccupant : public cIGZUnknown {

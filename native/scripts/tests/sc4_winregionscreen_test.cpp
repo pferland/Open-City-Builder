@@ -27,6 +27,7 @@ bool GenericConfirmationDialog(const cIGZString&, const cIGZString&, const cIGZS
 }  // namespace nSC4UI
 
 static int failures = 0;
+static bool Near(float a, float b, float eps = 1e-4f) { return std::fabs(a - b) <= eps; }
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
 using namespace sc4;
 
@@ -80,6 +81,7 @@ struct FakeView final : IRegionView {
     RegionViewCity* cityAtPoint = nullptr;
     std::vector<std::string> log;
     int scrollX = 0, scrollY = 0;
+    float zoom = 1.0f;
     int mapMode = -1;
     int regionIndex = -1;
     bool labels = false, grid = false, tutorial = false, scrollIndicator = false;
@@ -91,6 +93,8 @@ struct FakeView final : IRegionView {
     void AddCity(const RegionViewCity&) override { ++addedCities; log.push_back("addCity"); }
     void UpdateCity(RegionViewCity*) override { log.push_back("updateCity"); }
     void SetScrollPos(int x, int y) override { scrollX = x; scrollY = y; }
+    void SetZoom(float z) override { zoom = z; }
+    float Zoom() const override { return zoom; }
     RegionViewCity* GetCityAtPoint(int, int) override { return cityAtPoint; }
     RegionViewCity* GetSelectedCity() override { return selected; }
     void ClearSelection() override { selected = nullptr; log.push_back("clear"); }
@@ -346,6 +350,12 @@ struct FakeHost final : IRegionScreenHost {
     IWinBuffer* CreateBlankDisplayBuffer() override {
         ++blankBuffers;
         return NewSnapshotBuffer();
+    }
+    bool ScaleDefaultSnapshot(IWinBuffer*, IWinBuffer*, int scale, IWinBuffer** outImage, IWinBuffer** outMask) override {
+        if (scale <= 1) return false;
+        *outImage = NewSnapshotBuffer();
+        *outMask = NewSnapshotBuffer();
+        return true;
     }
     cISCPropertyHolder* CreateTuningProperties() override {
         if (!tuning) return nullptr;
@@ -687,6 +697,17 @@ int main() {
         host.snapshotSet = 0;
         screen->SetCitySnapshotsToDefault(stored);
 
+        // extended city tiers (size 3 = 8x8 XL, size 4 = 16x16 XXL) use scaled default snapshots
+        RegionViewCity xlCity;
+        xlCity.x = 0; xlCity.z = 0; xlCity.size = 3;
+        screen->SetCitySnapshotsToDefault(xlCity);
+        CHECK(xlCity.snapshot.get() != nullptr && xlCity.mask.get() != nullptr);
+        RegionViewCity xxlCity;
+        xxlCity.x = 8; xxlCity.z = 0; xxlCity.size = 4;
+        screen->SetCitySnapshotsToDefault(xxlCity);
+        CHECK(xxlCity.snapshot.get() != nullptr && xxlCity.mask.get() != nullptr &&
+              xxlCity.snapshot.get() != xlCity.snapshot.get());
+
         // population: 5 + 7 through the host's city refs
         cityA->population = 5;
         cityA->name = "Alpha City";
@@ -838,6 +859,56 @@ int main() {
         CHECK(host.albums == 1);
     }
 
+    // --- zoom: fixed keyboard increment/decrement + smooth cursor-anchored mouse wheel ---
+    {
+        host.cellRight = 31;
+        host.cellBottom = 31;
+        screen->ComputeBaseLimits();
+        CHECK(screen->FitZoom() < 0.30f);
+        const std::vector<float> stops = screen->ZoomStops();
+        CHECK(stops.size() >= 4 && Near(stops.front(), screen->FitZoom(), 1e-4f) && Near(stops.back(), 1.0f, 1e-4f));
+
+        // Keyboard fixed steps (decrement / increment / Home fit / '1' normal 1.0x)
+        CHECK(screen->GZOnKeyDown(0xbd, 0));   // '-' steps down immediately
+        CHECK(Near(screen->Zoom(), screen->TargetZoom(), 1e-5f) && screen->Zoom() < 1.0f);
+        CHECK(Near(view->zoom, screen->Zoom(), 1e-5f));
+        const float firstStep = screen->Zoom();
+        CHECK(screen->GZOnKeyDown(0xbd, 0));
+        CHECK(screen->Zoom() < firstStep);
+        CHECK(screen->GZOnKeyDown(0x24, 0));   // Home fits entire enlarged region
+        CHECK(Near(screen->Zoom(), screen->FitZoom(), 1e-4f));
+        CHECK(!screen->GZOnKeyDown(0xbd, 0) || Near(screen->Zoom(), screen->FitZoom(), 1e-4f));
+        CHECK(screen->GZOnKeyDown(0xbb, 1));   // Shift+'=' steps up
+        CHECK(screen->Zoom() > screen->FitZoom());
+        CHECK(screen->GZOnKeyDown('1', 0));    // '1' restores 1.0x
+        CHECK(Near(screen->Zoom(), 1.0f, 1e-4f));
+
+        // Smooth wheel zoom sets targetZoom_ smoothly toward cursor anchor and converges in GZPaint
+        const int anchorX = 480, anchorY = 120;
+        const float oldWorldX = screen->TargetX() + static_cast<float>(anchorX) / screen->Zoom();
+        const float oldWorldY = screen->TargetY() + static_cast<float>(anchorY) / screen->Zoom();
+        CHECK(screen->GZOnMouseWheel(anchorX, anchorY, 0, -120));
+        CHECK(screen->TargetZoom() < 1.0f);
+        CHECK(Near(screen->Zoom(), 1.0f, 1e-4f));   // not snapped immediately
+        screen->GZPaint();                            // syncs timer
+        g_ticks += 30;
+        screen->GZPaint();                            // advances smooth zoom toward target
+        CHECK(screen->Zoom() < 1.0f && screen->Zoom() >= screen->TargetZoom() - 1e-4f);
+        // Verify anchor stayed inside expanded view when not boundary-clamped
+        const float newWorldX = screen->TargetX() + static_cast<float>(anchorX) / screen->Zoom();
+        const float newWorldY = screen->TargetY() + static_cast<float>(anchorY) / screen->Zoom();
+        if (screen->TargetX() > screen->BoundMinX() && screen->TargetX() < screen->BoundMaxX())
+            CHECK(Near(newWorldX, oldWorldX, 1.0f));
+        if (screen->TargetY() > screen->BoundMinY() && screen->TargetY() < screen->BoundMaxY())
+            CHECK(Near(newWorldY, oldWorldY, 1.0f));
+
+        // Restore defaults before remaining checks
+        CHECK(screen->GZOnKeyDown('1', 0));
+        host.cellRight = 2;
+        host.cellBottom = 1;
+        screen->ComputeBaseLimits();
+    }
+
     // --- preferences
     {
         host.log.clear();
@@ -894,6 +965,28 @@ int main() {
     delete host.frameService;
     delete host.effects;
     SetRegionScreenHost(nullptr);
+
+    // --- Large-region bounds (> 0x20 vanilla clamp): verify 48x48 region cell bounds propagate unclipped
+    {
+        FakeHost largeHost;
+        FakeMgr2 largeMgr;
+        largeHost.mgr = &largeMgr;
+        largeHost.cellLeft = 0; largeHost.cellTop = 0; largeHost.cellRight = 47; largeHost.cellBottom = 47;
+        SetRegionScreenHost(&largeHost);
+        auto* largeScreen = new cSC4WinRegionScreen(&largeMgr);
+        largeScreen->AddRef();
+        largeScreen->SetArea(0, 0, 640, 480);
+        largeScreen->InitApplicationServices();
+        CHECK(largeScreen->TerrainMap() != nullptr);
+        CHECK(largeScreen->TerrainMap()->CellCountX() == 48 * 0x10 && largeScreen->TerrainMap()->CellCountZ() == 48 * 0x10);
+        largeScreen->ShutdownApplicationServices();
+        largeScreen->Release();
+        delete largeHost.renderer;
+        delete largeHost.frameService;
+        delete largeHost.effects;
+        SetRegionScreenHost(nullptr);
+    }
+
     if (!failures) std::printf("winregionscreen OK\n");
     return failures;
 }

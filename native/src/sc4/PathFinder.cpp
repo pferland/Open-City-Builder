@@ -11,12 +11,24 @@ namespace sc4 {
 // ---- ParseTripLocation ----------------------------------------------------------------------------------------------------
 
 // 0x1000d3ccc
-void ParseTripLocation(std::uint32_t key, std::uint8_t& travelType, std::int16_t& x, std::int16_t& z) {
-    travelType = std::uint8_t(key >> 16);
-    x = std::int16_t((key >> 8) & 0xff);
-    z = std::int16_t(key & 0xff);
-    if (std::int32_t(key) < 0) {
-        const std::uint32_t direction = (key >> 24) & 3;
+void ParseTripLocation(std::uint64_t key, std::uint8_t& travelType, std::int16_t& x, std::int16_t& z) {
+    if ((key & kWideTripKeyBit) != 0) {
+        travelType = std::uint8_t((key >> 32) & 0xffu);
+        x = std::int16_t(std::uint16_t((key >> 16) & 0xffffu));
+        z = std::int16_t(std::uint16_t(key & 0xffffu));
+        if (std::int64_t(key) < 0) {
+            const std::uint32_t direction = std::uint32_t((key >> 40) & 3u);
+            x = std::int16_t(x + kCellStepX[direction]);
+            z = std::int16_t(z + kCellStepZ[direction]);
+        }
+        return;
+    }
+    const std::uint32_t k32 = static_cast<std::uint32_t>(key);
+    travelType = std::uint8_t(k32 >> 16);
+    x = std::int16_t((k32 >> 8) & 0xff);
+    z = std::int16_t(k32 & 0xff);
+    if (std::int32_t(k32) < 0) {
+        const std::uint32_t direction = (k32 >> 24) & 3;
         x = std::int16_t(x + kCellStepX[direction]);
         z = std::int16_t(z + kCellStepZ[direction]);
     }
@@ -33,8 +45,9 @@ TripNodeHashMap::TripNodeHashMap() {
 TripNodeHashMap::~TripNodeHashMap() = default;   // 0x1000d4e86
 
 // 0x1000d2468: the node for `key`, created (zeroed, location parsed) at the head of its bucket if missing.
-TripNode* TripNodeHashMap::GetNode(std::uint32_t key) {
-    const std::uint32_t bucket = std::uint32_t((std::uint64_t(key) * 0x9e3779b1ull) % kBuckets);
+TripNode* TripNodeHashMap::GetNode(std::uint64_t key) {
+    const std::uint64_t mixed = (key >> 32) == 0 ? key : (key ^ (key >> 32));
+    const std::uint32_t bucket = std::uint32_t((mixed * 0x9e3779b1ull) % kBuckets);
     for (TripNode* n = buckets_[bucket]; n; n = n->chain)
         if (n->key == key) return n;
     if (next_ == blockEnd_) {
@@ -261,9 +274,7 @@ std::uint8_t cSC4PathFinder::EdgeTo(int fromX, int fromZ, int toX, int toZ) {
 void cSC4PathFinder::AddTripNode(int x, int z, std::uint8_t direction, std::uint8_t travelType, float stepCost, TripNode* parent,
                                  float limit, bool outside) {
     if ((blockedTypes_ >> (travelType & 0x1f)) & 1) return;
-    std::uint32_t key = std::uint32_t(z & 0xff) | (std::uint32_t(x & 0xff) << 8) | (std::uint32_t(direction) << 24) |
-                        (std::uint32_t(travelType) << 16) | (std::uint32_t(parent->direction) << 26);
-    if (outside) key |= 0x80000000u;
+    const std::uint64_t key = MakeTripKey(x, z, direction, travelType, parent->direction, false, outside);
     if (parent->parent && parent->parent->key == key) return;   // straight back where we came from
     const float newCost = stepCost + parent->cost;
     if (newCost <= limit || (tripFlags_ & 1)) {
@@ -341,8 +352,8 @@ void cSC4PathFinder::DoSuccessfulTrip() {
         route_->clear();
         for (TripNode* n = goal; n; n = n->parent) {
             RouteData data;
-            data.x = std::uint8_t(n->x);
-            data.z = std::uint8_t(n->z);
+            data.x = std::uint16_t(n->x);
+            data.z = std::uint16_t(n->z);
             data.travelType = n->travelType;
             route_->push_front(data);
         }
@@ -460,8 +471,7 @@ bool cSC4PathFinder::CreateStartNodes() {
                 const std::uint16_t conn = host_->Connections(t, cx, cz);
                 for (int s = 0; s < 4; ++s) {
                     if (!sides[s] || ((conn >> (4 * s)) & 0xf) == 0) continue;
-                    const std::uint32_t key = ((0x10u | std::uint32_t(s)) << 24) | (std::uint32_t(t) << 16) | (std::uint32_t(cx & 0xff) << 8) |
-                                              std::uint32_t(cz & 0xff);
+                    const std::uint64_t key = MakeTripKey(cx, cz, std::uint8_t(s), std::uint8_t(t), 0, true, false);
                     TripNode* node = nodes_.GetNode(key);
                     node->cost = costs[t];
                     node->score = Heuristic(cx, cz) * heuristicWeight_ + node->cost;
@@ -498,7 +508,7 @@ bool cSC4PathFinder::CreateStartNodes() {
         for (const IPathFinderHost::FerryArrival& a : arrivals)
             for (int t = 0; t < 9; ++t) {
                 if (!((startMask >> t) & 1) || !((a.mask >> t) & 1)) continue;
-                const std::uint32_t key = (0x10u << 24) | (std::uint32_t(t) << 16) | (std::uint32_t(a.x & 0xff) << 8) | std::uint32_t(a.z & 0xff);
+                const std::uint64_t key = MakeTripKey(a.x, a.z, 0, std::uint8_t(t), 0, true, false);
                 TripNode* node = nodes_.GetNode(key);
                 node->cost = costs[t] + a.cost;
                 node->score = Heuristic(a.x, a.z) * heuristicWeight_ + node->cost;
@@ -785,9 +795,29 @@ void cSC4PathFinder::GetCompressedRoute(std::vector<std::uint8_t>& out, std::uin
     TripNode* root = nodes.front();
     int hx = root->x, hz = root->z;
     if (!inCity(hx, hz)) inner(hx, hz);
-    out.push_back(root->travelType);
-    out.push_back(std::uint8_t(hx));
-    out.push_back(std::uint8_t(hz));
+    bool wide = hx > 0xff || hz > 0xff;
+    for (std::size_t i = 1; i < nodes.size() && !wide; ++i) {
+        TripNode* prev = nodes[i - 1];
+        TripNode* n = nodes[i];
+        const int dx = n->x - prev->x, dz = n->z - prev->z;
+        if (std::abs(dx) + std::abs(dz) != 1) {
+            int jx = n->x, jz = n->z;
+            if (!inCity(jx, jz)) inner(jx, jz);
+            if (jx > 0xff || jz > 0xff) wide = true;
+        }
+    }
+    auto emitCoord = [&](int v) {
+        if (wide) {
+            const std::uint16_t u = static_cast<std::uint16_t>(v);
+            out.push_back(std::uint8_t(u & 0xff));
+            out.push_back(std::uint8_t(u >> 8));
+        } else {
+            out.push_back(std::uint8_t(v));
+        }
+    };
+    out.push_back(std::uint8_t(root->travelType | (wide ? 0x80 : 0)));
+    emitCoord(hx);
+    emitCoord(hz);
     travelTypes |= 1u << (root->travelType & 0x1f);
     std::vector<std::uint8_t> run;
     std::uint8_t runType = 0;
@@ -818,8 +848,8 @@ void cSC4PathFinder::GetCompressedRoute(std::vector<std::uint8_t>& out, std::uin
             int jx = n->x, jz = n->z;
             if (!inCity(jx, jz)) inner(jx, jz);
             out.push_back(std::uint8_t(n->travelType | (ferry ? 0x80 : 0)));
-            out.push_back(std::uint8_t(jx));
-            out.push_back(std::uint8_t(jz));
+            emitCoord(jx);
+            emitCoord(jz);
         }
     }
     flush();

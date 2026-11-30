@@ -3053,6 +3053,18 @@ int main() {
         edges.ComputeMaxHeightsForEdgeVertices({0, 0, 4, 4}, {0, 0, 4, 4}, {0, 0}, {3, 0}, heights, merged);
         CHECK(merged.size() == 4);                          // vertices (0,0)..(3,0)
         CHECK(merged[0] == 5.0f && merged[1] == 50.0f && merged[2] == 7.0f && merged[3] == 9.0f);
+
+        // Mixed-size neighbor edge reconciliation (4x4 L tile 0..256 sharing border with 8x8 XL tile 256..768).
+        TerrainPointI xlEdgeA, xlEdgeB;
+        CHECK(cSTETerrain::GetEdgeSharedWithNeighboringCity({0, 0, 256, 256}, {256, 0, 768, 512}, xlEdgeA, xlEdgeB));
+        CHECK(xlEdgeA.x == 256 && xlEdgeB.x == 256 && xlEdgeA.z == 0 && xlEdgeB.z == 256);
+        std::vector<float> xlHeights(513, 12.0f);
+        xlHeights[250] = 75.0f;
+        std::map<int, float> xlMerged;
+        edges.ComputeMaxHeightsForEdgeVertices({0, 0, 256, 256}, {256, 0, 768, 512}, {256, 0}, {256, 256}, xlHeights,
+                                               xlMerged);
+        CHECK(xlMerged.size() == 257);
+        CHECK(Near(xlMerged[250 * 257 + 256], 75.0f));
         host.hasRegion = false;
         host.regionalCity = nullptr;
     }

@@ -2,6 +2,7 @@
 #include "platform/Unwired.h"
 #include "sc4/SLString.h"
 #include "sc4/RegionDialogs.h"
+#include "sc4/WinRegionBuilder.h"
 
 #include <algorithm>
 
@@ -114,6 +115,7 @@ cSC4WinRegionScreen::~cSC4WinRegionScreen() {   // @ 0x100235edc
     frameService_ = nullptr;  // borrowed
     ReleaseUnknown(graphicSystem_);
     for (IWinBuffer*& buffer : snapshots_) ReleaseBuffer(buffer);
+    for (IWinBuffer*& buffer : extendedSnapshots_) ReleaseBuffer(buffer);
     cities_.clear();
     notifications_ = nullptr;   // owned by the host (the original has the helper inline at +0x1b8)
     if (accelerator_) {
@@ -161,24 +163,32 @@ bool cSC4WinRegionScreen::DoMessage(cGZMessage& message) {   // @ 0x100239fcc
         return true;
     }
     if (type == kRegionScreenScrollDelta) {
-        targetX_ += static_cast<float>(static_cast<std::int32_t>(message.param1)) * 0.00390625f;
-        targetY_ += static_cast<float>(static_cast<std::int32_t>(message.param2)) * 0.00390625f;
+        const float invZoom = zoom_ > 0.02f ? (1.0f / zoom_) : 1.0f;
+        targetX_ += static_cast<float>(static_cast<std::int32_t>(message.param1)) * 0.00390625f * invZoom;
+        targetY_ += static_cast<float>(static_cast<std::int32_t>(message.param2)) * 0.00390625f * invZoom;
         return true;
     }
     if (type == 0x1b && message.param2 - 5 <= 1) {
         // A key message: param3 points at a cGZMessage-style record whose +8 / +0x10 words are the key and modifiers.
         // (The original dereferences param3 without a check; the port guards so a malformed message cannot crash.)
-        if (message.param3 != 0 && accelerator_) {
+        if (message.param3 != 0) {
             const auto* keyMessage = reinterpret_cast<const cGZMessage*>(static_cast<std::uintptr_t>(message.param3));
-            std::uint32_t command = 0;
-            if (accelerator_->TestForAccelerator(static_cast<std::uint32_t>(keyMessage->param1),
-                                                 static_cast<std::uint32_t>(keyMessage->param2),
-                                                 message.param2 == 5, command)) {
-                if (IRegionScreenHost* host = RegionScreenHost()) {
-                    if (cIGZCommandServer* server = host->CommandServer()) {
-                        server->ExecuteCommand(command, nullptr, nullptr);
+            const auto key = static_cast<std::uint32_t>(keyMessage->param1);
+            const auto mods = static_cast<std::uint32_t>(keyMessage->param2);
+            bool matchedAccel = false;
+            if (accelerator_) {
+                std::uint32_t command = 0;
+                if (accelerator_->TestForAccelerator(key, mods, message.param2 == 5, command)) {
+                    matchedAccel = true;
+                    if (IRegionScreenHost* host = RegionScreenHost()) {
+                        if (cIGZCommandServer* server = host->CommandServer()) {
+                            server->ExecuteCommand(command, nullptr, nullptr);
+                        }
                     }
                 }
+            }
+            if (!matchedAccel && message.param2 == 5) {
+                HandleZoomKey(key, mods);
             }
         }
         return true;
@@ -288,7 +298,11 @@ bool cSC4WinRegionScreen::ProcessCommand(std::uint32_t command, cIGZCommandParam
                 size = 2;
                 if (!input->CompareParameterString(1, "large", false)) {
                     size = 3;
-                    if (!input->CompareParameterString(1, "any", false)) size = input->operator[](1).GetValUint32();
+                    if (!input->CompareParameterString(1, "any", false)) {
+                        if (input->CompareParameterString(1, "xl", false)) size = 4;
+                        else if (input->CompareParameterString(1, "xxl", false)) size = 5;
+                        else size = input->operator[](1).GetValUint32();
+                    }
                 }
             }
         }
@@ -532,6 +546,7 @@ bool cSC4WinRegionScreen::Shutdown() {   // @ 0x100239aa0
     for (cIGZWin*& panel : panels_) ReleaseWindow(panel);
     for (cIGZWin*& button : panelButtons_) ReleaseWindow(button);
     for (IWinBuffer*& buffer : snapshots_) ReleaseBuffer(buffer);
+    for (IWinBuffer*& buffer : extendedSnapshots_) ReleaseBuffer(buffer);
     if (host) host->FlushResources();
     cGZWin::Shutdown();
     PostRegionScreenMessage(kRegionScreenMsgLeftRegion);
@@ -546,9 +561,9 @@ void cSC4WinRegionScreen::InitApplicationServices() {   // @ 0x100238972 (PARTIA
     }
     int left = 0, top = 0, right = 0, bottom = 0;
     if (host) host->RegionCellBounds(left, top, right, bottom);
-    // The original clamps the cell counts to 0x20 and multiplies them by 0x10 (16 vertices per region cell).
-    int cellsX = std::min((right - left) + 1, 0x20);
-    int cellsZ = std::min((bottom - top) + 1, 0x20);
+    // Extended from vanilla's 0x20 clamp so arbitrarily large regions receive full terrain bounds (16 vertices per cell).
+    int cellsX = std::max((right - left) + 1, 1);
+    int cellsZ = std::max((bottom - top) + 1, 1);
     terrainMap_ = new cSC4RegionalTerrainMap(270.0f, 0.0f, cellsX * 0x10, cellsZ * 0x10, 64.0f);
     terrainMap_->Init();
     if (host) host->SetTerrainMap(terrainMap_);
@@ -799,6 +814,26 @@ void cSC4WinRegionScreen::SetCitySnapshotsToDefault(RegionViewCity& city) {   //
     if (size >= 0 && size < 3) {
         city.snapshot = snapshots_[base + size * 2];
         city.mask = snapshots_[base + size * 2 + 1];
+    } else if (size >= 3 && size <= kRegionScreenMaxCitySizeCode) {
+        const int setIdx = snapshotSet == 1 ? 1 : 0;
+        const int tierIdx = size - 3;   // 0 = 8x8 (size 3), 1 = 16x16 (size 4)
+        const int cacheIdx = (setIdx * 2 + tierIdx) * 2;
+        if (!extendedSnapshots_[cacheIdx] && host && snapshots_[base + 4] && snapshots_[base + 5]) {
+            IWinBuffer* scaledImage = nullptr;
+            IWinBuffer* scaledMask = nullptr;
+            const int scale = 1 << (size - 2);
+            if (host->ScaleDefaultSnapshot(snapshots_[base + 4], snapshots_[base + 5], scale, &scaledImage, &scaledMask)) {
+                extendedSnapshots_[cacheIdx] = scaledImage;
+                extendedSnapshots_[cacheIdx + 1] = scaledMask;
+            }
+        }
+        if (extendedSnapshots_[cacheIdx] && extendedSnapshots_[cacheIdx + 1]) {
+            city.snapshot = extendedSnapshots_[cacheIdx];
+            city.mask = extendedSnapshots_[cacheIdx + 1];
+        } else {
+            city.snapshot = nullptr;
+            city.mask = nullptr;
+        }
     } else {
         city.snapshot = nullptr;
         city.mask = nullptr;
@@ -839,16 +874,18 @@ void cSC4WinRegionScreen::MakeWholeRegion() {   // @ 0x10023a66c (i386 0x001a3f1
     }
     const int wantWidth = cellsX * 64 + 1, wantHeight = cellsZ * 64 + 1;
     if (width != wantWidth || height != wantHeight) {
-        cRZString text;
-        text.Sprintf("Region bitmap size is incorrect -- %dx%d, should be %dx%d", width, height, wantWidth, wantHeight);
-        host->ShowMessageBox(text, cRZString("Region generation error"));
-        host->ReleaseHeightFieldBitmap();
-        return;
+        if (!host->ResampleHeightFieldBitmap(wantWidth, wantHeight)) {
+            cRZString text;
+            text.Sprintf("Region bitmap size is incorrect -- %dx%d, should be %dx%d", width, height, wantWidth, wantHeight);
+            host->ShowMessageBox(text, cRZString("Region generation error"));
+            host->ReleaseHeightFieldBitmap();
+            return;
+        }
     }
     for (const RegionViewCity& city : cities) host->DeleteCity(city);   // region vslot 0x2c GetCity, then 0x38 DeleteCity
     AddRef();
     for (const RegionViewCity& city : cities) {
-        const int side = 0x100 >> (2 - (city.size & 0x1f));
+        const int side = 64 << (city.size & 0x1f);
         RegionCityRef* regional = GetOrCreateRegionalCity(city, true);
         const bool made = regional && host->NewCityFromHeightField(regional, city.x * 64, city.z * 64, side);
         if (getenv("SC4_DEBUG")) fprintf(stderr, "region screen: whole region city %d,%d (%d px) -> %d\n", city.x, city.z, side, made ? 1 : 0);
@@ -856,6 +893,24 @@ void cSC4WinRegionScreen::MakeWholeRegion() {   // @ 0x10023a66c (i386 0x001a3f1
     Release();
     host->ReleaseHeightFieldBitmap();
     host->ReloadRegion();   // cISC4App vslot 0x30 (0)
+}
+
+void cSC4WinRegionScreen::OpenRegionBuilder(bool editCurrentRegion) {
+    IRegionScreenHost* host = RegionScreenHost();
+    if (!host) return;
+    int index = -1;
+    if (IRegionBuilderHost* builderHost = host->RegionBuilderHost()) {
+        index = SC4DisplayRegionBuilderDialog(this, builderHost, editCurrentRegion);
+    } else if (!editCurrentRegion) {
+        index = SC4DisplayNewRegionDialog(this, host->NewRegionNation());
+    }
+    if (getenv("SC4_DEBUG")) fprintf(stderr, "region screen: region builder (edit=%d) -> %d\n", editCurrentRegion ? 1 : 0, index);
+    if (index < 0) return;
+    if (!editCurrentRegion) {
+        host->SelectRegion(index);
+        SetUserPreferencesToCurrentRegion();
+    }
+    host->ReloadRegion();
 }
 
 // ===================================================================================================================
@@ -901,6 +956,8 @@ bool cSC4WinRegionScreen::LaunchCity(const cRZString& name, std::uint32_t size, 
     const std::uint32_t nameLength = name.Strlen();
     int wantedCells = 0;
     if (size < 3) wantedCells = kRegionScreenCityCellCounts[size];
+    else if (size >= 4 && size <= static_cast<std::uint32_t>(kRegionScreenMaxCitySizeCode + 1))
+        wantedCells = RegionScreenCityCellCount(size - 1);   // 4="xl" -> 64 cells (size 3), 5="xxl" -> 256 cells (size 4)
     for (RegionViewCity& city : cities_) {
         RegionCityRef* cityRef = host->FindCity(city.x, city.z);
         IRegionalCity* regional = cityRef ? cityRef->get() : nullptr;
@@ -1016,9 +1073,10 @@ void cSC4WinRegionScreen::ComputeBaseLimits() {   // @ 0x100237106
     const float mapHeight = static_cast<float>((bottom + 1) - top);
     float heightPart = mapHeight * 37.49f;
     const int halfX = cityHalfSizeX_;
-    int totalWidth = static_cast<int>(static_cast<float>(halfX * 2) + mapWidth * 90.51f + heightPart);
-    float totalHeight = static_cast<float>(
-        static_cast<int>(static_cast<float>(cityHalfSizeY_ * 2) + mapHeight * 45.25f + mapWidth * 18.75f));
+    const float fullWidthF = static_cast<float>(halfX * 2) + mapWidth * 90.51f + heightPart;
+    const float fullHeightF = static_cast<float>(cityHalfSizeY_ * 2) + mapHeight * 45.25f + mapWidth * 18.75f;
+    int totalWidth = static_cast<int>(fullWidthF);
+    float totalHeight = static_cast<float>(static_cast<int>(fullHeightF));
     int width = GetW();
     const float originPartX = static_cast<float>(-halfX - width / 2) - heightPart;
     const int halfY = cityHalfSizeY_;
@@ -1042,13 +1100,73 @@ void cSC4WinRegionScreen::ComputeBaseLimits() {   // @ 0x100237106
     }
     const int originY = static_cast<int>(totalHeight) / 2 + static_cast<int>(originPartY);
     const int maxX = static_cast<int>(widthExcess) + originX;
+
+    worldBoxMinX_ = static_cast<float>(-halfX) - heightPart;
+    worldBoxMinY_ = static_cast<float>(-halfY) - 45.25f;
+    worldBoxMaxX_ = worldBoxMinX_ + fullWidthF;
+    worldBoxMaxY_ = worldBoxMinY_ + fullHeightF;
+    for (const RegionViewCity& city : cities_) {
+        if (!city.snapshot) continue;
+        const cRZRect* bounds = city.snapshot->GetBounds();
+        if (!bounds) continue;
+        const int bw = bounds->right - bounds->left;
+        const int bh = bounds->bottom - bounds->top;
+        if (bw <= 0 || bh <= 0) continue;
+        const float cx0 = std::floor(city.mapX);
+        const float cy1 = std::floor(city.mapY);
+        const float cy0 = cy1 - static_cast<float>(bh);
+        const float cx1 = cx0 + static_cast<float>(bw);
+        worldBoxMinX_ = std::min(worldBoxMinX_, cx0);
+        worldBoxMinY_ = std::min(worldBoxMinY_, cy0);
+        worldBoxMaxX_ = std::max(worldBoxMaxX_, cx1);
+        worldBoxMaxY_ = std::max(worldBoxMaxY_, cy1);
+    }
+    hasWorldBox_ = true;
+
+    const float vw = static_cast<float>(GetW());
+    const float vh = static_cast<float>(GetH());
+    const float padW = vw > 128.0f ? (vw - 32.0f) : std::max(1.0f, vw);
+    const float padH = vh > 160.0f ? (vh - 80.0f) : std::max(1.0f, vh);
+    const float spanX = std::max(1.0f, worldBoxMaxX_ - worldBoxMinX_);
+    const float spanY = std::max(1.0f, worldBoxMaxY_ - worldBoxMinY_);
+    fitZoom_ = std::clamp(std::min(padW / spanX, padH / spanY), 0.04f, 1.0f);
+    if (zoom_ < fitZoom_) zoom_ = fitZoom_;
+    if (targetZoom_ < fitZoom_) targetZoom_ = fitZoom_;
+
     boundMinX_ = originX;
     boundMinY_ = originY;
     boundMaxX_ = maxX;
     boundMaxY_ = heightExcess + originY;
+    if (zoom_ < 1.0f - 1e-4f) UpdateScrollBoundsForZoom();
     if (clouds_) {
         clouds_->SetCloudArea(static_cast<float>(originX), static_cast<float>(originY),
-                              static_cast<float>(GetW() + maxX), static_cast<float>(GetH() + boundMaxY_));
+                              static_cast<float>(GetW() + maxX), static_cast<float>(GetH() + heightExcess + originY));
+    }
+}
+
+void cSC4WinRegionScreen::UpdateScrollBoundsForZoom() {
+    if (!hasWorldBox_ || zoom_ <= 0.0f) return;
+    if (zoom_ >= 1.0f - 1e-4f) {
+        ComputeBaseLimits();
+        return;
+    }
+    const float visW = static_cast<float>(GetW()) / zoom_;
+    const float visH = static_cast<float>(GetH()) / zoom_;
+    const float spanX = worldBoxMaxX_ - worldBoxMinX_;
+    const float spanY = worldBoxMaxY_ - worldBoxMinY_;
+    if (visW >= spanX) {
+        const int cx = static_cast<int>(std::floor((worldBoxMinX_ + worldBoxMaxX_) * 0.5f - visW * 0.5f));
+        boundMinX_ = boundMaxX_ = cx;
+    } else {
+        boundMinX_ = static_cast<int>(std::floor(worldBoxMinX_));
+        boundMaxX_ = static_cast<int>(std::ceil(worldBoxMaxX_ - visW));
+    }
+    if (visH >= spanY) {
+        const int cy = static_cast<int>(std::floor((worldBoxMinY_ + worldBoxMaxY_) * 0.5f - visH * 0.5f));
+        boundMinY_ = boundMaxY_ = cy;
+    } else {
+        boundMinY_ = static_cast<int>(std::floor(worldBoxMinY_));
+        boundMaxY_ = static_cast<int>(std::ceil(worldBoxMaxY_ - visH));
     }
 }
 
@@ -1078,8 +1196,26 @@ bool cSC4WinRegionScreen::GZPaint() {   // @ 0x100237382
     } else {
         const std::uint32_t elapsed = paintTimer_.GetElapsedTimeU32();
         paintTimer_.Restart();
+        const int milliseconds = elapsed < 0xc9 ? static_cast<int>(elapsed) : 200;
+        if (std::fabs(targetZoom_ - zoom_) > 1e-4f) {
+            const float dt = static_cast<float>(milliseconds) / 1000.0f;
+            const float t = 1.0f - std::exp(-14.0f * dt);
+            const float nextZoom = std::fabs(targetZoom_ - zoom_) < 0.001f
+                ? targetZoom_
+                : (zoom_ + (targetZoom_ - zoom_) * t);
+            const float ax = zoomAnchorValid_ ? zoomAnchorX_ : static_cast<float>(GetW()) * 0.5f;
+            const float ay = zoomAnchorValid_ ? zoomAnchorY_ : static_cast<float>(GetH()) * 0.5f;
+            const float worldAnchorX = targetX_ + ax / zoom_;
+            const float worldAnchorY = targetY_ + ay / zoom_;
+            zoom_ = std::clamp(nextZoom, fitZoom_, 1.0f);
+            targetX_ = worldAnchorX - ax / zoom_;
+            targetY_ = worldAnchorY - ay / zoom_;
+            UpdateScrollBoundsForZoom();
+            if (view_) view_->SetZoom(zoom_);
+            if (clouds_) clouds_->SetZoom(zoom_);
+            if (std::fabs(targetZoom_ - zoom_) <= 1e-4f) zoomAnchorValid_ = false;
+        }
         if (smoothing_) {
-            const int milliseconds = elapsed < 0xc9 ? static_cast<int>(elapsed) : 200;
             const float targetX = smoothTargetX_;
             const float targetY = smoothTargetY_;
             float currentX = targetX_;
@@ -1201,8 +1337,53 @@ bool cSC4WinRegionScreen::GZOnMouseDownL(int x, int y, std::uint32_t) {   // @ 0
     return true;
 }
 
-bool cSC4WinRegionScreen::GZOnKeyDown(std::uint32_t, std::uint32_t) {   // @ 0x10023b7ac
+bool cSC4WinRegionScreen::GZOnMouseWheel(int x, int y, std::uint32_t, int delta) {
+    if (delta == 0) return false;
+    if (!hasWorldBox_) ComputeBaseLimits();
+    const float steps = static_cast<float>(delta) / 120.0f;
+    const float nextTarget = targetZoom_ * std::pow(1.15f, steps);
+    SetZoom(nextTarget, static_cast<float>(x), static_cast<float>(y), false);
+    return true;
+}
+
+bool cSC4WinRegionScreen::HandleZoomKey(std::uint32_t key, std::uint32_t modifiers) {
+    // Region Builder hotkeys: F4 or Ctrl+B (Edit Current Region), Ctrl+N (New Region in Region Builder)
+    if (key == 0x73 && modifiers == 0) {
+        OpenRegionBuilder(true);
+        return true;
+    }
+    if ((modifiers & 2u) != 0) {  // Ctrl held
+        if (key == 'B' || key == 'b') {
+            OpenRegionBuilder(true);
+            return true;
+        }
+        if (key == 'N' || key == 'n') {
+            OpenRegionBuilder(false);
+            return true;
+        }
+    }
+    if ((modifiers & ~1u) != 0) return false;
+    // Zoom in (+ / = / Numpad+ / PageUp)
+    if (key == 0x6b || key == 0xbb || key == 0x21) return StepZoom(+1);
+    // Zoom out (- / Numpad- / PageDown)
+    if (key == 0x6d || key == 0xbd || key == 0x22) return StepZoom(-1);
+    // Fit full region (Home or '0' without shift)
+    if (key == 0x24 || (key == '0' && modifiers == 0)) {
+        if (!hasWorldBox_) ComputeBaseLimits();
+        SetZoom(fitZoom_, static_cast<float>(GetW()) * 0.5f, static_cast<float>(GetH()) * 0.5f, true);
+        return true;
+    }
+    // Normal 1:1 region zoom ('1' without shift)
+    if (key == '1' && modifiers == 0) {
+        if (!hasWorldBox_) ComputeBaseLimits();
+        SetZoom(1.0f, static_cast<float>(GetW()) * 0.5f, static_cast<float>(GetH()) * 0.5f, true);
+        return true;
+    }
     return false;
+}
+
+bool cSC4WinRegionScreen::GZOnKeyDown(std::uint32_t key, std::uint32_t modifiers) {   // @ 0x10023b7ac
+    return HandleZoomKey(key, modifiers);
 }
 
 bool cSC4WinRegionScreen::GZOnKeyUp(std::uint32_t, std::uint32_t) {   // @ 0x10023b7b4
@@ -1368,14 +1549,8 @@ bool cSC4WinRegionScreen::GZOnCommand(std::uint32_t command, std::uint64_t param
         }
         return true;
     }
-    case 0x2a5b0000: {   // new region: the made region becomes the active one and the region screen is rebuilt for it
-        if (!host) return true;
-        const int index = SC4DisplayNewRegionDialog(this, host->NewRegionNation());
-        if (getenv("SC4_DEBUG")) fprintf(stderr, "region screen: new region dialog -> %d\n", index);
-        if (index < 0) return true;
-        host->SelectRegion(index);                      // cISC4Nation vslot 0x24 (SetActiveRegion)
-        SetUserPreferencesToCurrentRegion();
-        host->ReloadRegion();
+    case 0x2a5b0000: {   // new region: opens the Region Builder (or legacy dialog if no builder host)
+        OpenRegionBuilder(false);
         return true;
     }
     case 0x0a5510a9:   // the options menu's game options button
@@ -1550,6 +1725,72 @@ void cSC4WinRegionScreen::ShutdownApplicationServices() {   // @ 0x100239dac
 // ===================================================================================================================
 // Test access
 // ===================================================================================================================
+
+void cSC4WinRegionScreen::SetZoom(float zoom, float anchorX, float anchorY, bool immediate) {
+    if (!hasWorldBox_) ComputeBaseLimits();
+    const float clamped = std::clamp(zoom, fitZoom_, 1.0f);
+    if (!immediate) {
+        targetZoom_ = clamped;
+        zoomAnchorX_ = anchorX;
+        zoomAnchorY_ = anchorY;
+        zoomAnchorValid_ = true;
+        smoothing_ = false;
+        return;
+    }
+    const float worldAnchorX = targetX_ + anchorX / zoom_;
+    const float worldAnchorY = targetY_ + anchorY / zoom_;
+    zoom_ = targetZoom_ = clamped;
+    zoomAnchorValid_ = false;
+    smoothing_ = false;
+    targetX_ = worldAnchorX - anchorX / zoom_;
+    targetY_ = worldAnchorY - anchorY / zoom_;
+    UpdateScrollBoundsForZoom();
+    targetX_ = std::clamp(targetX_, static_cast<float>(boundMinX_), static_cast<float>(boundMaxX_));
+    targetY_ = std::clamp(targetY_, static_cast<float>(boundMinY_), static_cast<float>(boundMaxY_));
+    UpdateRendererPosition();
+    const int sx = static_cast<int>(std::lround(targetX_));
+    const int sy = static_cast<int>(std::lround(targetY_));
+    if (view_) {
+        view_->SetZoom(zoom_);
+        view_->SetScrollPos(sx, sy);
+    }
+    if (clouds_) {
+        clouds_->SetZoom(zoom_);
+        clouds_->SetOffset(cRZPoint{sx, sy});
+    }
+}
+
+std::vector<float> cSC4WinRegionScreen::ZoomStops() const {
+    static constexpr float kPresets[] = {0.0625f, 0.125f, 0.25f, 0.35f, 0.50f, 0.75f, 1.0f};
+    std::vector<float> stops;
+    stops.push_back(fitZoom_);
+    for (float preset : kPresets) {
+        if (preset > fitZoom_ + 0.015f) stops.push_back(preset);
+    }
+    return stops;
+}
+
+bool cSC4WinRegionScreen::StepZoom(int direction) {
+    if (direction == 0) return false;
+    if (!hasWorldBox_) ComputeBaseLimits();
+    const std::vector<float> stops = ZoomStops();
+    if (stops.empty()) return false;
+    const float current = targetZoom_;
+    float next = current;
+    if (direction > 0) {
+        next = stops.back();
+        for (float stop : stops) {
+            if (stop > current + 0.005f) { next = stop; break; }
+        }
+    } else {
+        next = stops.front();
+        for (std::size_t i = stops.size(); i-- > 0;) {
+            if (stops[i] < current - 0.005f) { next = stops[i]; break; }
+        }
+    }
+    SetZoom(next, static_cast<float>(GetW()) * 0.5f, static_cast<float>(GetH()) * 0.5f, true);
+    return true;
+}
 
 void cSC4WinRegionScreen::SetBounds(int minX, int minY, int maxX, int maxY) {
     boundMinX_ = minX;

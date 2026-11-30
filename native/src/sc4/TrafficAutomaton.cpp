@@ -1523,7 +1523,14 @@ std::uint8_t cSC4TrafficAutomaton::GetDesiredLookaheadCount() const {
 // layer, the cell lifespan, the network occupant, the path key, the path index and the route deque (three bytes per
 // entry). The original answers the base Write result, not the later stream error.
 bool cSC4TrafficAutomaton::Write(cIGZOStream& stream) const {
-    stream.SetUint16(2);
+    bool wide = false;
+    for (const RouteData& entry : route_) {
+        if (entry.x > 0xff || entry.z > 0xff) {
+            wide = true;
+            break;
+        }
+    }
+    stream.SetUint16(wide ? 3u : 2u);
     if (!cSC4Automaton::Write(stream)) return false;
     SC4WriteGZSerializable(stream, static_cast<const cIGZSerializable*>(leader_));
     stream.SetUint32(populateLayer_);
@@ -1533,20 +1540,25 @@ bool cSC4TrafficAutomaton::Write(cIGZOStream& stream) const {
     stream.SetUint32(pathIndex_);
     stream.SetUint32(static_cast<std::uint32_t>(route_.size()));
     for (const RouteData& entry : route_) {
-        stream.SetUint8(entry.x);
-        stream.SetUint8(entry.z);
+        if (wide) {
+            stream.SetUint16(entry.x);
+            stream.SetUint16(entry.z);
+        } else {
+            stream.SetUint8(static_cast<std::uint8_t>(entry.x));
+            stream.SetUint8(static_cast<std::uint8_t>(entry.z));
+        }
         stream.SetUint8(entry.travelType);
     }
     return true;
 }
 
-// 0x10011ac58: version 2 only. The base record is read first; the base's leader is then released and replaced by the
-// traffic record's second leader reference. The occupant comes from the host (the original's SC4ReadGZSerializable with
-// iid 0xa821ef94 needs the GZCOM factory). The route deque is refilled from three bytes per entry.
+// 0x10011ac58: version 2 (8-bit route coords) and 3 (16-bit route coords). The base record is read first; the base's
+// leader is then released and replaced by the traffic record's second leader reference. The occupant comes from the
+// host (the original's SC4ReadGZSerializable with iid 0xa821ef94 needs the GZCOM factory).
 bool cSC4TrafficAutomaton::Read(cIGZIStream& stream) {
     std::uint16_t version = 0;
     stream.GetUint16(version);
-    if (version != 2) return false;
+    if (version != 2 && version != 3) return false;
     if (!cSC4Automaton::Read(stream)) return false;
     if (leader_) {
         cSC4Automaton* old = leader_;
@@ -1575,8 +1587,16 @@ bool cSC4TrafficAutomaton::Read(cIGZIStream& stream) {
     stream.GetUint32(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         RouteData entry;
-        stream.GetUint8(entry.x);
-        stream.GetUint8(entry.z);
+        if (version >= 3) {
+            stream.GetUint16(entry.x);
+            stream.GetUint16(entry.z);
+        } else {
+            std::uint8_t cx = 0, cz = 0;
+            stream.GetUint8(cx);
+            stream.GetUint8(cz);
+            entry.x = cx;
+            entry.z = cz;
+        }
         stream.GetUint8(entry.travelType);
         route_.push_back(entry);
     }

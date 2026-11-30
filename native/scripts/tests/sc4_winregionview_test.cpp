@@ -774,6 +774,44 @@ void TestPointTransparency() {
     child->Release();
 }
 
+void TestZoomRectsHitTestAndMipRender() {
+    Rig rig;
+    cSC4WinRegionView* view = rig.view;
+    CHECK(view->Init());
+    cIGZBuffer* image = MakeBuffer(64, 32);
+    CHECK(image->Lock(cIGZBuffer::kLockWrite));
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 64; ++x) image->SetPixel(x, y, 0xff2060a0u);
+    image->Unlock(cIGZBuffer::kLockWrite);
+
+    cSC4RegionViewCity city = MakeCity(2, 3, 200.0f, 320.0f, image);
+    // Single full-row hit span covering x = 0..64 on every row y = 0..32
+    for (int y = 0; y < 32; ++y) {
+        city.hitSpans.push_back(static_cast<std::uint32_t>(0 + 1 + y * 0x10000));
+        city.hitSpans.push_back(static_cast<std::uint32_t>(64 + 1 + y * 0x10000));
+    }
+    rig.host.cities[{2, 3}] = nullptr;
+    view->AddCity(&city);
+    view->SetScrollPos(100, 200);
+
+    // At 0.5x zoom: world city rect (200, 288)..(264, 320) minus scroll (100, 200) -> screen (50, 44)..(82, 60)
+    view->SetZoom(0.5f);
+    CHECK(std::fabs(view->Zoom() - 0.5f) < 1e-5f);
+    cRZRect rect;
+    view->GetRegionScreenRect(city, rect);
+    CHECK(rect.left == 50 && rect.top == 44 && rect.right == 82 && rect.bottom == 60);
+    CHECK(view->GetCityAtPoint(60, 50) == &city);
+    CHECK(view->GetCityAtPoint(45, 50) == nullptr);
+
+    // LOD 1 mip render at world (0, 0) covers mip coords (0..128) -> (100..132, 144..160) should be tinted non-zero
+    cIGZBuffer* tile = MakeBuffer(256, 256);
+    view->RenderTileAtScale(tile, 0, 0, 1);
+    CHECK((tile->GetPixel(110, 150) & 0x00ffffffu) != 0);
+    tile->Release();
+    view->ClearCities();
+    image->Release();
+}
+
 }  // namespace
 
 int main() {
@@ -791,6 +829,7 @@ int main() {
     TestUpdateSignpostDefaultsAndSkip();
     TestRenderTileBackdrop();
     TestPointTransparency();
+    TestZoomRectsHitTestAndMipRender();
     SetSLBufferHost(nullptr);
     SetLanguageFormatter(nullptr);
     if (failures == 0) std::printf("all tests passed\n");

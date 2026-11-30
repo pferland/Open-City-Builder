@@ -256,7 +256,10 @@ public:
         float waterNightColorAdjustment[3] = {1, 1, 1};
         std::vector<float> meanCityEdgeLayerHeights = {0, 0};
         float cityEdgeTexTilingFactors[2] = {1, 1};
-        float cityEdgeLayerHeights[2][0x101] = {};
+        std::vector<float> cityEdgeLayerHeights[2] = {
+            std::vector<float>(0x101u, 0.0f),
+            std::vector<float>(0x101u, 0.0f),
+        };
         float cityEdgeV = 0.015625f;                // DAT_100b729e0
         ITerrainViewHost* host = nullptr;
     };

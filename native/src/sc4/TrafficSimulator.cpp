@@ -48,17 +48,17 @@ const std::array<std::uint8_t, 9> cSC4TrafficSimulator::kTravelModeToTransitNetw
 
 // ---- CellSet ------------------------------------------------------------------------------------------
 
-bool CellSet::Insert(std::uint16_t cell) {
+bool CellSet::Insert(std::uint32_t cell) {
     if (!index_.emplace(cell, items_.size()).second) return false;
     items_.push_back(cell);
     return true;
 }
 
-bool CellSet::Erase(std::uint16_t cell) {
+bool CellSet::Erase(std::uint32_t cell) {
     const auto it = index_.find(cell);
     if (it == index_.end()) return false;
     const std::size_t slot = it->second;
-    const std::uint16_t last = items_.back();
+    const std::uint32_t last = items_.back();
     items_[slot] = last;
     index_[last] = slot;
     items_.pop_back();
@@ -122,8 +122,38 @@ bool cSC4TrafficSimulator::Write(cIGZOStream& stream) const {
 bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
     constexpr int kNetworkTypes = 13, kTravelTypes = 9;
     const auto grid = [&stream](const cISC4SimGridBase* g) { SC4WriteGZSerializable(stream, g); };
-    const int cellsX = cellsX_ > 0 ? cellsX_ : lastX_ + 1, cellsZ = cellsZ_ > 0 ? cellsZ_ : lastZ_ + 1;
-    stream.SetUint16(41);
+    const int cellsX = EffectiveCellsX(), cellsZ = EffectiveCellsZ();
+    auto cellSetWide = [](const CellSet& set) {
+        for (std::size_t i = 0; i < set.Size(); ++i)
+            if ((set.At(i) & kWideTrafficCellBit) != 0) return true;
+        return false;
+    };
+    bool wide = cellsX > 256 || cellsZ > 256 ||
+                cellSetWide(healthyRoads_) || cellSetWide(damagedRoads_) ||
+                cellSetWide(healthyRail_) || cellSetWide(damagedRail_);
+    for (const auto& [key, _] : edgeDensities_) {
+        if ((key & kWideEdgeDensityBit) != 0) { wide = true; break; }
+    }
+    for (const auto& [id, sw] : transitSwitches_) {
+        (void)id;
+        if (sw.accessX > 0xff || sw.accessZ > 0xff) { wide = true; break; }
+    }
+    for (const auto& [key, tunnel] : tunnels_) {
+        if ((key & kWideTrafficCellBit) != 0 || tunnel.otherX > 0xff || tunnel.otherZ > 0xff) { wide = true; break; }
+    }
+    for (const FerryTerminal& ft : ferryTerminals_) {
+        if (ft.departureX > 0xff || ft.departureZ > 0xff || ft.arrivalX > 0xff || ft.arrivalZ > 0xff ||
+            ft.waterX > 0xff || ft.waterZ > 0xff || ft.lotX > 0xff || ft.lotZ > 0xff) {
+            wide = true;
+            break;
+        }
+        for (const FerryTerminalLink& l : ft.links) {
+            if ((l.key & kWideTrafficCellBit) != 0) { wide = true; break; }
+        }
+        if (wide) break;
+    }
+    const std::uint32_t recordVersion = wide ? 42u : 41u;
+    stream.SetUint16(std::uint16_t(recordVersion));
     stream.SetSint32(kNetworkTypes);                         // network types
     stream.SetSint32(1);                                     // bridge rows
     stream.SetSint32(kNetworkTypes);                         // legacy rows
@@ -156,7 +186,8 @@ bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
     grid(peakRatio_);
     stream.SetUint32(std::uint32_t(edgeDensities_.size()));
     for (const auto& [key, record] : edgeDensities_) {
-        stream.SetUint32(key);
+        if (wide) stream.SetUint64(key);
+        else stream.SetUint32(std::uint32_t(key));
         for (std::uint16_t v : record.last) stream.SetUint16(v);
         stream.SetUint16(record.density);
         for (std::uint16_t v : record.current) stream.SetUint16(v);
@@ -182,15 +213,18 @@ bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
         ids->SetTractSize(1);
         modes->SetInstanceID(0x69d5c424);
         ids->SetInstanceID(0x69d5c42d);
-        if (!switchIds_.empty() && !switches.empty())
-            for (int x = 0; x < ids->GetTractCountX() && x < modes->GetTractCountX() && x < 256; ++x)
-                for (int z = 0; z < ids->GetTractCountZ() && z < modes->GetTractCountZ() && z < 256; ++z) {
-                    const std::size_t cell = (std::size_t(x) << 8) | std::size_t(z);
+        if (!switchIds_.empty() && !switches.empty()) {
+            const int maxX = std::min(std::min(ids->GetTractCountX(), modes->GetTractCountX()), GridCellsX());
+            const int maxZ = std::min(std::min(ids->GetTractCountZ(), modes->GetTractCountZ()), GridCellsZ());
+            for (int x = 0; x < maxX; ++x)
+                for (int z = 0; z < maxZ; ++z) {
+                    const std::size_t cell = CellIndex(x, z);
                     const std::uint32_t id = switchIds_[cell];
                     if (id == 0 || std::none_of(switches.begin(), switches.end(), [id](const auto& e) { return e.first == id; })) continue;
                     ids->SetTractValue(x, z, id);
                     modes->SetTractValue(x, z, switchModes_[cell]);
                 }
+        }
         grid(modes);
         grid(ids);
         modes->Release();
@@ -206,8 +240,13 @@ bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
         stream.SetFloat32(sw.cost);                          // time factor
         stream.SetFloat32(sw.capacity);
         stream.SetUint8(sw.hasAccessPoint ? 1 : 0);
-        stream.SetUint8(sw.accessX);
-        stream.SetUint8(sw.accessZ);
+        if (wide) {
+            stream.SetUint16(sw.accessX);
+            stream.SetUint16(sw.accessZ);
+        } else {
+            stream.SetUint8(std::uint8_t(sw.accessX));
+            stream.SetUint8(std::uint8_t(sw.accessZ));
+        }
         stream.SetFloat32(sw.usage);                         // the two counters
         stream.SetFloat32(sw.percent);
         stream.SetUint32(std::uint32_t(sw.rules.size()));
@@ -231,14 +270,23 @@ bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
     stream.SetUint32(cycleStartDate_);
     stream.SetUint8(std::uint8_t(strikeState_));
     stream.SetSint32(strikeDays_);
-    const auto damage = [&stream](std::uint32_t cells, int damaged, float rate, const CellSet& intact, const CellSet& broken) {
+    const auto damage = [&stream, wide](std::uint32_t cells, int damaged, float rate, const CellSet& intact, const CellSet& broken) {
         stream.SetUint32(cells);
         stream.SetUint32(std::uint32_t(damaged));
         stream.SetFloat32(rate);
+        auto emitCell = [&](std::uint32_t cell) {
+            if (wide) {
+                stream.SetUint32(cell);
+            } else {
+                int x = 0, z = 0;
+                UnpackTrafficCellKey(cell, x, z);
+                stream.SetUint16(std::uint16_t((x << 8) | (z & 0xff)));
+            }
+        };
         stream.SetUint32(std::uint32_t(intact.Size()));
-        for (std::size_t i = 0; i < intact.Size(); ++i) stream.SetUint16(intact.At(i));
+        for (std::size_t i = 0; i < intact.Size(); ++i) emitCell(intact.At(i));
         stream.SetUint32(std::uint32_t(broken.Size()));
-        for (std::size_t i = 0; i < broken.Size(); ++i) stream.SetUint16(broken.At(i));
+        for (std::size_t i = 0; i < broken.Size(); ++i) emitCell(broken.At(i));
     };
     damage(roadPotholeTotal_, roadPotholeCount_, roadFundingAccum_, healthyRoads_, damagedRoads_);
     damage(railPotholeTotal_, railPotholeCount_, railFundingAccum_, healthyRail_, damagedRail_);
@@ -331,7 +379,7 @@ bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
     };
     stats(statsPublished_, std::uint16_t(statRoadPotholes_), freightByte_);
     stats(statsWork_, 0, 0);
-    WriteTunnelTable(stream, kTravelTypes);
+    WriteTunnelTable(stream, kTravelTypes, wide);
     stream.SetFloat32(avgCarCommute_);
     stream.SetFloat32(carLenSum_);
     stream.SetUint32(carLenCount_);
@@ -349,7 +397,7 @@ bool cSC4TrafficSimulator::WriteFreshCityRecord(cIGZOStream& stream) const {
         stream.SetUint32(typeCountsPublished_[std::size_t(i)]);
         stream.SetUint32(typeCountsBuilding_[std::size_t(i)]);
     }
-    WriteFerryTerminals(stream, 0x29);                       // the ferry total and the ferry terminals
+    WriteFerryTerminals(stream, recordVersion);              // the ferry total and the ferry terminals
     return !stream.GetError();
 }
 
@@ -401,10 +449,17 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
     many(u32, [&] { reference(0xc9bd939a); });
     reference(0xc9bd939a);
     reference(0xc9bd939a);
+    const bool wide = version >= 0x2a;
     t.GetUint32(stream, u32);                                       // edge densities: key, 4 x 4 + 1 + 4 x 4 shorts
     many(u32, [&] {
-        std::uint32_t key = 0;
-        t.GetUint32(stream, key);
+        std::uint64_t key = 0;
+        if (wide) {
+            t.GetUint64(stream, key);
+        } else {
+            std::uint32_t k32 = 0;
+            t.GetUint32(stream, k32);
+            key = k32;
+        }
         // before version 0x14 the 33 shorts are stored as floats, followed by one more float the original reads and drops
         if (version < 0x14) { for (int k = 0; k < 34; ++k) t.GetFloat32(stream, f32); return; }
         TrafficEdgeDensity record;
@@ -423,7 +478,9 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
         reference(0x26bb767e);
         t.GetFloat32(stream, f32); t.GetFloat32(stream, f32); t.GetFloat32(stream, f32);
         if (version < 0x1d) { t.GetUint32(stream, u32); many(u32, [&] { t.GetUint8(stream, u8); }); }   // the old rule list: bytes
-        t.GetBool(stream, flag); t.GetUint8(stream, u8); t.GetUint8(stream, u8);
+        t.GetBool(stream, flag);
+        if (wide) { t.GetUint16(stream, u16); t.GetUint16(stream, u16); }
+        else { t.GetUint8(stream, u8); t.GetUint8(stream, u8); }
         t.GetFloat32(stream, f32);
         t.GetFloat32(stream, f32);
         if (version >= 0x1d) {
@@ -447,15 +504,15 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
     t.GetUint32(stream, u32);
     t.GetUint32(stream, u32);
     t.GetFloat32(stream, f32);
-    for (int set = 0; set < 2; ++set) {                           // two sets of 16-bit keys
+    for (int set = 0; set < 2; ++set) {                           // two sets of cell keys
         t.GetUint32(stream, u32);
-        many(u32, [&] { t.GetUint16(stream, u16); });
+        many(u32, [&] { if (wide) t.GetUint32(stream, u32); else t.GetUint16(stream, u16); });
     }
     if (version > 0x19) {                                         // later versions: two values, a float and two more key sets
         t.GetUint32(stream, u32); t.GetUint32(stream, u32); t.GetFloat32(stream, f32);
         for (int set = 0; set < 2; ++set) {
             t.GetUint32(stream, u32);
-            many(u32, [&] { t.GetUint16(stream, u16); });
+            many(u32, [&] { if (wide) t.GetUint32(stream, u32); else t.GetUint16(stream, u16); });
         }
     }
     t.GetUint8(stream, u8);                                       // the cycle state
@@ -526,9 +583,22 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
     tunnels_.clear();
     stream.GetUint32(u32);
     many(u32, [&] {
-        std::uint16_t key = 0;
+        std::uint32_t key = 0;
         TunnelInfo tunnel;
-        stream.GetUint16(key); stream.GetUint8(tunnel.otherX); stream.GetUint8(tunnel.otherZ);
+        if (wide) {
+            stream.GetUint32(key);
+            stream.GetUint16(tunnel.otherX);
+            stream.GetUint16(tunnel.otherZ);
+        } else {
+            std::uint16_t k16 = 0;
+            std::uint8_t ox = 0, oz = 0;
+            stream.GetUint16(k16);
+            stream.GetUint8(ox);
+            stream.GetUint8(oz);
+            key = PackTrafficCellKey(k16 >> 8, k16 & 0xff);
+            tunnel.otherX = ox;
+            tunnel.otherZ = oz;
+        }
         stream.GetUint16(tunnel.travelTypes); stream.GetUint16(tunnel.networkType);
         for (std::int32_t i = 0; i < tunnelWidth; ++i) {
             stream.GetFloat32(f32);
@@ -536,7 +606,7 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
         }
         tunnels_[key] = tunnel;
     });
-    t.Live([this, tunnelWidth](cIGZOStream& out) { WriteTunnelTable(out, tunnelWidth); });
+    t.Live([this, tunnelWidth, wide](cIGZOStream& out) { WriteTunnelTable(out, tunnelWidth, wide); });
     t.GetFloat32(stream, f32);                                       // average car commute (recomputed)
     t.GetFloat32(stream, L.carLenSum); t.GetUint32(stream, L.carLenCount);
     if (version >= 0x15) { t.GetFloat32(stream, L.freightLenSum); t.GetUint32(stream, L.freightCount); }
@@ -566,11 +636,16 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
         many(u32, [&] {
             FerryTerminal ft;
             if (version < 0x20) stream.GetUint16(u16);
-            stream.GetUint8(ft.departureX); stream.GetUint8(ft.departureZ); stream.GetUint8(ft.arrivalX); stream.GetUint8(ft.arrivalZ);
-            stream.GetUint8(ft.waterX); stream.GetUint8(ft.waterZ);
+            auto readCoord = [&](std::uint16_t& out) {
+                if (wide) { stream.GetUint16(out); }
+                else { std::uint8_t b = 0; stream.GetUint8(b); out = b; }
+            };
+            readCoord(ft.departureX); readCoord(ft.departureZ);
+            readCoord(ft.arrivalX); readCoord(ft.arrivalZ);
+            readCoord(ft.waterX); readCoord(ft.waterZ);
             stream.GetUint8(ft.type);
             stream.GetUint16(ft.travelTypes); stream.GetUint16(ft.ridersLast); stream.GetUint16(ft.ridersCurrent);
-            if (version >= 0x26) { stream.GetUint8(ft.lotX); stream.GetUint8(ft.lotZ); }
+            if (version >= 0x26) { readCoord(ft.lotX); readCoord(ft.lotZ); }
             auto bytes = [&](std::vector<std::uint8_t>& v) {
                 std::uint32_t n = 0;
                 stream.GetUint32(n);
@@ -581,7 +656,9 @@ bool cSC4TrafficSimulator::Read(cIGZIStream& stream) {
             stream.GetUint32(links);
             many(links, [&] {
                 FerryTerminalLink l;
-                stream.GetFloat32(l.cost); stream.GetSint16(l.arrivalX); stream.GetSint16(l.arrivalZ); stream.GetUint16(l.key);
+                stream.GetFloat32(l.cost); stream.GetSint16(l.arrivalX); stream.GetSint16(l.arrivalZ);
+                if (wide) { stream.GetUint32(l.key); }
+                else { std::uint16_t k16 = 0; stream.GetUint16(k16); l.key = PackTrafficCellKey(k16 >> 8, k16 & 0xff); }
                 bytes(l.route);
                 if (version >= 0x24) { stream.GetUint16(l.lastA); stream.GetUint16(l.lastB); stream.GetUint16(l.currentA); stream.GetUint16(l.currentB); }
                 ft.links.push_back(std::move(l));
@@ -769,7 +846,9 @@ void cSC4TrafficSimulator::InitGrid(int cellsX, int cellsZ) {
     neighborConnections_[3].assign(std::size_t(std::max(cellsX, 0)), {});
     cellTripFlags_.assign(std::size_t(std::max(cellsX, 0)) + 2,
                           std::vector<std::uint8_t>(std::size_t(std::max(cellsZ, 0)) + 2, 0));
-    cellConnections_.assign(0x10000, {});
+    cellConnections_.assign(std::size_t(GridCellsX()) * std::size_t(GridCellsZ()), {});
+    switchIds_.clear();
+    switchModes_.clear();
     connectionCounts_.fill(0);
     tripCapacityTotals_.fill(0);
     neighborPools_.clear();
@@ -824,8 +903,16 @@ std::uint8_t cSC4TrafficSimulator::GetConnectionCount(int networkType, int x, in
     return info ? info->connectionCount : 0;
 }
 
-std::uint32_t cSC4TrafficSimulator::EdgeDensityKey(int x, int z, int travelType, bool secondDirection) {
-    return std::uint32_t(x << 8) | std::uint32_t(z) | (std::uint32_t(travelType) & 0xff) << 16 | std::uint32_t(secondDirection) << 24;
+std::uint64_t cSC4TrafficSimulator::EdgeDensityKey(int x, int z, int travelType, bool secondDirection) {
+    if (static_cast<unsigned>(x) <= 0xffu && static_cast<unsigned>(z) <= 0xffu) {
+        return std::uint64_t(std::uint32_t(x << 8) | std::uint32_t(z) |
+                             ((std::uint32_t(travelType) & 0xffu) << 16) |
+                             (std::uint32_t(secondDirection) << 24));
+    }
+    return kWideEdgeDensityBit | std::uint64_t(std::uint16_t(z)) |
+           (std::uint64_t(std::uint16_t(x)) << 16) |
+           ((std::uint64_t(travelType) & 0xffull) << 32) |
+           ((secondDirection ? 1ull : 0ull) << 40);
 }
 
 TrafficEdgeDensity& cSC4TrafficSimulator::EdgeDensityEntry(int x, int z, int travelType, bool secondDirection) {
@@ -843,8 +930,8 @@ float cSC4TrafficSimulator::GetTravelTimeRatio(int x, int z, int travelType) con
         for (int k = 0; k < 9; ++k) {
             if (!tunables_.travelTypeEnabled[k]) continue;
             // both directions of the edge (the original passes the second flag implicitly for the second call)
-            density += GetTrafficEdgeDensity(x & 0xff, z & 0xff, k, false).density;
-            density += GetTrafficEdgeDensity(x & 0xff, z & 0xff, k, true).density;
+            density += GetTrafficEdgeDensity(x, z, k, false).density;
+            density += GetTrafficEdgeDensity(x, z, k, true).density;
         }
         const NetworkInfo* info = GetNetworkInfo(kTravelModeToTransitNetwork[std::size_t(travelType)], x, z);
         if (info) return congestionToInverseSpeed_.GetOutputValue(float(density) * info->inverseCapacity);
@@ -938,8 +1025,9 @@ void cSC4TrafficSimulator::ApplyPotholeChanges(CellSet& healthy, CellSet& damage
     std::uint32_t count = delta > 0 ? std::uint32_t(delta) : std::uint32_t(-delta);
     count = std::min<std::uint32_t>(count, std::uint32_t(source.Size()));
     for (; count != 0; --count) {
-        const std::uint16_t cell = source.At(random_->RandomUint32Uniform(std::uint32_t(source.Size())));
-        const int x = cell >> 8, z = cell & 0xff;
+        const std::uint32_t cell = source.At(random_->RandomUint32Uniform(std::uint32_t(source.Size())));
+        int x = 0, z = 0;
+        UnpackTrafficCellKey(cell, x, z);
         if (NetworkInfo* info = GetNetworkInfo(networkType, x, z)) {
             info->potholePenalty = delta > 0 ? tunables_.potholePenalty : 0.0f;
             host_->PostPotholeMessage(x, z, delta > 0);
@@ -972,7 +1060,7 @@ void cSC4TrafficSimulator::ApplyMassTransitFunding(const SC4Percentage& funding)
 }
 
 bool cSC4TrafficSimulator::CheckRailAccident(int x, int z) const {
-    if (!damagedRail_.Contains(std::uint16_t((x << 8) | z))) return false;
+    if (!damagedRail_.Contains(PackTrafficCellKey(x, z))) return false;
     return random_->RandomDoubleUniform() < double(tunables_.railAccidentChance);
 }
 
@@ -1864,12 +1952,20 @@ bool cSC4TrafficSimulator::SetupPathFinderForLot(cISC4PathFinder* pathFinder, IT
 }  // namespace sc4
 
 namespace sc4 {
-void cSC4TrafficSimulator::WriteTunnelTable(cIGZOStream& stream, int costs) const {
+void cSC4TrafficSimulator::WriteTunnelTable(cIGZOStream& stream, int costs, bool wide) const {
     stream.SetUint32(std::uint32_t(tunnels_.size()));
     for (const auto& [key, tunnel] : tunnels_) {
-        stream.SetUint16(key);
-        stream.SetUint8(tunnel.otherX);
-        stream.SetUint8(tunnel.otherZ);
+        if (wide) {
+            stream.SetUint32(key);
+            stream.SetUint16(tunnel.otherX);
+            stream.SetUint16(tunnel.otherZ);
+        } else {
+            int kx = 0, kz = 0;
+            UnpackTrafficCellKey(key, kx, kz);
+            stream.SetUint16(std::uint16_t((kx << 8) | (kz & 0xff)));
+            stream.SetUint8(std::uint8_t(tunnel.otherX));
+            stream.SetUint8(std::uint8_t(tunnel.otherZ));
+        }
         stream.SetUint16(tunnel.travelTypes);
         stream.SetUint16(tunnel.networkType);
         for (int i = 0; i < costs; ++i) stream.SetFloat32(i < 9 ? tunnel.cost[std::size_t(i)] : 0.0f);

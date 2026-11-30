@@ -799,6 +799,9 @@ src/sc4/TileRules.cpp
 src/sc4/NetworkPreview.cpp
 src/gz/LegacyControlListBox.cpp
 src/sc4/RegionDialogs.cpp
+src/sc4/RegionLayoutEditor.cpp
+src/sc4/RegionGenerator.cpp
+src/sc4/WinRegionBuilder.cpp
 src/sc4/ImportCityDialog.cpp
 src/gz/WinListBox.cpp
 src/gz/WinLineInput.cpp

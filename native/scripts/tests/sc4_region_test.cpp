@@ -238,9 +238,11 @@ int main() {
         region->GetAllCities(all);
         CHECK(all.size() == 1 && all.front().get() == city);
 
-        // hash: ((x & 0xf) << 4) | (z & 0xf)
-        CHECK(cSC4Region::RegionalCellHashFunction{}(sc4::SC4PointT<int>{0x12, 0x34}) == 0x24);
-        CHECK(cSC4Region::RegionalCellHashFunction{}(sc4::SC4PointT<int>{-1, -1}) == 0xff);
+        // spatial hash distributes beyond 16x16 region bounds without wrapping
+        const cSC4Region::RegionalCellHashFunction hasher;
+        CHECK(hasher(sc4::SC4PointT<int>{0x12, 0x34}) != hasher(sc4::SC4PointT<int>{0x02, 0x04}));
+        CHECK(hasher(sc4::SC4PointT<int>{48, 48}) != hasher(sc4::SC4PointT<int>{0, 0}));
+        CHECK(hasher(sc4::SC4PointT<int>{-1, -1}) != hasher(sc4::SC4PointT<int>{15, 15}));
 
         sc4::SC4RectT<int> rect;
         region->GetBoundingRect(rect);
@@ -250,7 +252,7 @@ int main() {
         PaintSquare(bitmap, 0, 0, 2, 0x0000ff00);   // green: 2x2
         PaintSquare(bitmap, 3, 0, 1, 0x00ff0000);   // red: 1x1
         PaintSquare(bitmap, 4, 4, 4, 0x000000ff);   // blue: 4x4
-        PaintSquare(bitmap, 0, 4, 1, 0x00ffff00);   // yellow: not a power of two, ignored
+        PaintSquare(bitmap, 0, 4, 1, 0x00ffff00);   // stray 1x1 yellow: not a valid 8x8 tile, ignored
         region->ParseCityLocations(bitmap);
         std::vector<cISC4Region::cLocation> locations;
         region->GetCityLocations(locations);
@@ -260,6 +262,18 @@ int main() {
         CHECK(locations[2].x == 4 && locations[2].z == 4 && locations[2].size == 2);
         region->GetBoundingRect(rect);
         CHECK(rect.x0 == 0 && rect.z0 == 0 && rect.x1 == 4 && rect.z1 == 4);
+
+        // Extended config.bmp tiles: 8x8 yellow (size=3) and 16x16 cyan (size=4) in a 24x16 region.
+        cGZBuffer* extended = MakeBitmap(24, 16);
+        PaintSquare(extended, 0, 0, 8, 0x00ffff00);    // yellow: 8x8 (size=3 -> 512x512)
+        PaintSquare(extended, 8, 0, 16, 0x0000ffff);   // cyan: 16x16 (size=4 -> 1024x1024)
+        PaintSquare(extended, 0, 8, 1, 0x0000ffff);    // stray 1x1 cyan: ignored
+        region->ParseCityLocations(extended);
+        region->GetCityLocations(locations);
+        CHECK(locations.size() == 2);
+        CHECK(locations[0].x == 0 && locations[0].z == 0 && locations[0].size == 3);
+        CHECK(locations[1].x == 8 && locations[1].z == 0 && locations[1].size == 4);
+        extended->Release();
 
         // A single location is a degenerate rectangle: all zero.
         cGZBuffer* one = MakeBitmap(1, 1);

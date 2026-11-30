@@ -78,20 +78,20 @@ bool cSC4TripData::Read(cIGZIStream& stream) {
 // ---------------------------------------------------------------------------------------- construction
 
 cSC4Lot::cSC4Lot(int x0, int z0, int sizeX, int sizeZ, int facing) {
-    const std::uint8_t x1 = static_cast<std::uint8_t>(x0 - 1 + sizeX);
-    const std::uint8_t z1 = static_cast<std::uint8_t>(z0 - 1 + sizeZ);
-    rect_[0] = static_cast<std::uint8_t>(x0);
-    rect_[1] = static_cast<std::uint8_t>(z0);
+    const std::uint16_t x1 = static_cast<std::uint16_t>(x0 - 1 + sizeX);
+    const std::uint16_t z1 = static_cast<std::uint16_t>(z0 - 1 + sizeZ);
+    rect_[0] = static_cast<std::uint16_t>(x0);
+    rect_[1] = static_cast<std::uint16_t>(z0);
     rect_[2] = x1;
     rect_[3] = z1;
     facing_ = static_cast<std::uint8_t>(facing);
-    std::uint8_t cx = x1, cz = static_cast<std::uint8_t>(z0);
+    std::uint16_t cx = x1, cz = static_cast<std::uint16_t>(z0);
     std::uint8_t sx = static_cast<std::uint8_t>(sizeX), sz = static_cast<std::uint8_t>(sizeZ);
     switch (facing & 0xff) {
     case 0: break;
     case 1: cz = z1; std::swap(sx, sz); break;
-    case 2: cx = static_cast<std::uint8_t>(x0); cz = z1; break;
-    case 3: cx = static_cast<std::uint8_t>(x0); std::swap(sx, sz); break;
+    case 2: cx = static_cast<std::uint16_t>(x0); cz = z1; break;
+    case 3: cx = static_cast<std::uint16_t>(x0); std::swap(sx, sz); break;
     default: cx = 0; cz = 0; sx = sz = 0; break;       // size stays zero for an invalid facing
     }
     cellX_ = cx; cellZ_ = cz;
@@ -795,12 +795,20 @@ void cSC4Lot::UpdateRoadAccess() {
 // ----------------------------------------------------------------------------------- persistence
 
 bool cSC4Lot::Write(cIGZOStream& s) const {
-    s.SetUint16(8);
+    const bool needsWide = cellX_ > 0xff || cellZ_ > 0xff ||
+                           rect_[0] > 0xff || rect_[1] > 0xff || rect_[2] > 0xff || rect_[3] > 0xff;
+    s.SetUint16(needsWide ? 9 : 8);
     s.SetUint32(configuration_ ? configuration_->GetID() : 0);
     s.SetUint8(flags_);
-    for (int i = 0; i < 4; ++i) s.SetUint8(rect_[i]);
-    s.SetUint8(cellX_);
-    s.SetUint8(cellZ_);
+    if (needsWide) {
+        for (int i = 0; i < 4; ++i) s.SetUint16(rect_[i]);
+        s.SetUint16(cellX_);
+        s.SetUint16(cellZ_);
+    } else {
+        for (int i = 0; i < 4; ++i) s.SetUint8(static_cast<std::uint8_t>(rect_[i]));
+        s.SetUint8(static_cast<std::uint8_t>(cellX_));
+        s.SetUint8(static_cast<std::uint8_t>(cellZ_));
+    }
     s.SetFloat32(altitude_);
     s.SetFloat32(slopeAtConstruction_);
     s.SetFloat32(slope_);
@@ -844,25 +852,32 @@ bool cSC4Lot::Read(cIGZIStream& s) {
     initialized_ = true;
     std::uint16_t version = 0;
     s.GetUint16(version);
-    if (version >= 9) return false;
+    if (version >= 10) return false;
     s.GetUint32(savedConfigurationId_);
     s.GetUint8(flags_);
     auto readByteField = [&](std::uint8_t& out) {
         if (version < 6) { std::int32_t v = 0; s.GetSint32(v); out = static_cast<std::uint8_t>(v); }
         else s.GetUint8(out);
     };
+    auto readCoordField = [&](std::uint16_t& out) {
+        if (version >= 9) s.GetUint16(out);
+        else if (version < 6) { std::int32_t v = 0; s.GetSint32(v); out = static_cast<std::uint16_t>(v); }
+        else { std::uint8_t v = 0; s.GetUint8(v); out = v; }
+    };
     if (version < 6) {
         std::int32_t a = 0, b = 0, c = 0, d = 0;
         s.GetSint32(a); s.GetSint32(b); s.GetSint32(c); s.GetSint32(d);
-        rect_[0] = static_cast<std::uint8_t>(a);
-        rect_[2] = static_cast<std::uint8_t>(c);
-        rect_[1] = static_cast<std::uint8_t>(b);
-        rect_[3] = static_cast<std::uint8_t>(d);
+        rect_[0] = static_cast<std::uint16_t>(a);
+        rect_[2] = static_cast<std::uint16_t>(c);
+        rect_[1] = static_cast<std::uint16_t>(b);
+        rect_[3] = static_cast<std::uint16_t>(d);
+    } else if (version >= 9) {
+        for (int i = 0; i < 4; ++i) s.GetUint16(rect_[i]);
     } else {
-        for (int i = 0; i < 4; ++i) s.GetUint8(rect_[i]);
+        for (int i = 0; i < 4; ++i) { std::uint8_t v = 0; s.GetUint8(v); rect_[i] = v; }
     }
-    readByteField(cellX_);
-    readByteField(cellZ_);
+    readCoordField(cellX_);
+    readCoordField(cellZ_);
     s.GetFloat32(altitude_);
     s.GetFloat32(slopeAtConstruction_);
     s.GetFloat32(slope_);

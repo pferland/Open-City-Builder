@@ -90,6 +90,42 @@ void Downsample16(std::uint32_t* dst, long dstStride, const std::uint32_t* src, 
     } while (height != 0);
 }
 
+template <unsigned Factor, unsigned Shift>
+void DownsampleBox(std::uint32_t* dst, long dstStride, const std::uint32_t* src, long srcStride, unsigned width,
+                   unsigned height) {
+    const long rowStep = srcStride & ~3L;
+    constexpr std::uint32_t kHalf = 1u << (Shift - 1);
+    do {
+        for (unsigned i = 0; i < width; ++i) {
+            std::uint32_t r = 0, g = 0, b = 0;
+            for (unsigned row = 0; row < Factor; ++row) {
+                const std::uint32_t* rowPtr = reinterpret_cast<const std::uint32_t*>(
+                    reinterpret_cast<const std::uint8_t*>(src) + static_cast<std::ptrdiff_t>(row) * rowStep);
+                for (unsigned col = 0; col < Factor; ++col) {
+                    const std::uint32_t p = rowPtr[Factor * i + col];
+                    r += (p >> 16) & 0xffu;
+                    g += (p >> 8) & 0xffu;
+                    b += p & 0xffu;
+                }
+            }
+            dst[i] = (((r + kHalf) >> Shift) << 16) | (((g + kHalf) >> Shift) << 8) | ((b + kHalf) >> Shift);
+        }
+        src = reinterpret_cast<const std::uint32_t*>(Advance(reinterpret_cast<const std::uint8_t*>(src), srcStride * Factor));
+        dst = reinterpret_cast<std::uint32_t*>(Advance(reinterpret_cast<std::uint8_t*>(dst), dstStride));
+        --height;
+    } while (height != 0);
+}
+
+void Downsample64(std::uint32_t* dst, long dstStride, const std::uint32_t* src, long srcStride, unsigned width,
+                  unsigned height) {
+    DownsampleBox<8, 6>(dst, dstStride, src, srcStride, width, height);
+}
+
+void Downsample256(std::uint32_t* dst, long dstStride, const std::uint32_t* src, long srcStride, unsigned width,
+                   unsigned height) {
+    DownsampleBox<16, 8>(dst, dstStride, src, srcStride, width, height);
+}
+
 // 0x1005c761a: every source pixel becomes a 2x2 block (the map is coarser than the city cells).
 void Upsample4(std::uint32_t* dst, long dstStride, const std::uint32_t* src, long srcStride, unsigned width,
                unsigned height) {
@@ -175,6 +211,8 @@ ImageOp ImageOpForShift(int shift) {
         case 0: return &Downsample1;
         case 1: return &Downsample4;
         case 2: return &Downsample16;
+        case 3: return &Downsample64;
+        case 4: return &Downsample256;
         default: return nullptr;
     }
 }
@@ -343,9 +381,35 @@ void cSC4WinMiniMap::LoadTunableValues() {   // 0x1005c4c5c
     }
     IMiniMapRamp* water = host ? host->FindRamp(kMiniMapWaterRampProperty) : nullptr;
     if (water && host) host->InterpolateRamp(waterRamp_, 0x100, water->Data(), water->Count());
-    std::memset(dirtyBlocks_, 0xff, sizeof(dirtyBlocks_));
+    SetAllDirtyBlocks(true);
     terrainDirty_ = true;    // *(u16*)(this + 0x185) = 0x101
     needsUpdate_ = true;
+}
+
+void cSC4WinMiniMap::ResizeDirtyBlocks(int cellsX, int cellsZ) {
+    const int bx = std::max(16, (cellsX + 15) >> 4);
+    const int bz = std::max(16, (cellsZ + 15) >> 4);
+    dirtyBlocksWordsPerRow_ = (bx + 31) >> 5;
+    dirtyBlocksRows_ = bz;
+    dirtyBlocks_.assign(static_cast<std::size_t>(dirtyBlocksWordsPerRow_) * static_cast<std::size_t>(dirtyBlocksRows_),
+                        0xffffffffu);
+}
+
+void cSC4WinMiniMap::SetAllDirtyBlocks(bool dirty) {
+    std::fill(dirtyBlocks_.begin(), dirtyBlocks_.end(), dirty ? 0xffffffffu : 0u);
+}
+
+void cSC4WinMiniMap::MarkBlockDirty(int bx, int bz) {
+    if (bx < 0 || bz < 0 || bz >= dirtyBlocksRows_ || bx >= dirtyBlocksWordsPerRow_ * 32) return;
+    dirtyBlocks_[static_cast<std::size_t>(bz) * static_cast<std::size_t>(dirtyBlocksWordsPerRow_) +
+                 static_cast<std::size_t>(bx >> 5)] |= 1u << (bx & 31);
+}
+
+bool cSC4WinMiniMap::IsBlockDirty(int bx, int bz) const {
+    if (bx < 0 || bz < 0 || bz >= dirtyBlocksRows_ || bx >= dirtyBlocksWordsPerRow_ * 32) return false;
+    return (dirtyBlocks_[static_cast<std::size_t>(bz) * static_cast<std::size_t>(dirtyBlocksWordsPerRow_) +
+                         static_cast<std::size_t>(bx >> 5)] &
+            (1u << (bx & 31))) != 0;
 }
 
 void cSC4WinMiniMap::OnCityInit() {   // 0x1005c4dbc
@@ -484,14 +548,14 @@ bool cSC4WinMiniMap::GZOnMouseDownR(int, int, std::uint32_t) { return true; }   
 void cSC4WinMiniMap::InvalidateTZMapRect(const cRZRect& rect) {   // 0x1005c56ea
     int x0 = rect.left >> 4, x1 = rect.right >> 4;
     int y0 = rect.top >> 4, y1 = rect.bottom >> 4;
-    if (x1 > 15) x1 = 15;
-    if (y1 > 15) y1 = 15;
-    // The original clamps only the far edges and indexes with the near ones as they are (0x1005c56ea); a
-    // negative rectangle corner would read before dirtyBlocks_, so the port drops such blocks.
+    const int maxBx = std::max(15, ((cityCellsX_ + 15) >> 4) - 1);
+    const int maxBy = std::max(15, ((cityCellsZ_ + 15) >> 4) - 1);
+    if (x1 > maxBx) x1 = maxBx;
+    if (y1 > maxBy) y1 = maxBy;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     for (int y = y0; y <= y1; ++y)
-        for (int x = x0; x <= x1; ++x) dirtyBlocks_[y] |= 1u << (x & 31);
+        for (int x = x0; x <= x1; ++x) MarkBlockDirty(x, y);
     terrainDirty_ = true;
     needsUpdate_ = true;
 }
@@ -521,7 +585,7 @@ void cSC4WinMiniMap::InitTZMap() {   // 0x1005c5a08
         } while (value < mapSize_);
         zoomShift_ = shift;
     }
-    std::memset(dirtyBlocks_, 0xff, sizeof(dirtyBlocks_));
+    ResizeDirtyBlocks(cellsX, cellsZ);
     terrainDirty_ = true;
     needsUpdate_ = true;
 }
@@ -547,7 +611,7 @@ void cSC4WinMiniMap::SetZoneColor(std::uint32_t index, std::uint32_t color) {   
 std::uint32_t cSC4WinMiniMap::SetFlags(std::uint32_t mask, std::uint32_t value) {   // 0x1005c599a
     UnhookOccupantMessages();
     flags_ = (~mask & flags_) ^ value;
-    std::memset(dirtyBlocks_, 0xff, sizeof(dirtyBlocks_));
+    SetAllDirtyBlocks(true);
     terrainDirty_ = true;
     needsUpdate_ = true;
     return flags_;
@@ -801,7 +865,7 @@ void cSC4WinMiniMap::UpdateTerrainAndZoneMap() {   // 0x1005c637a
     const int blocksZ = cellsZ >> 4;
     for (int blockZ = 0; blockZ < blocksZ; ++blockZ) {
         for (int blockX = 0; blockX < blocksX; ++blockX) {
-            if ((dirtyBlocks_[blockZ] & (1u << blockX)) == 0) continue;
+            if (!IsBlockDirty(blockX, blockZ)) continue;
             const cRZRect rect{blockX << 4, blockZ << 4, (blockX << 4) | 15, (blockZ << 4) | 15};
             float altitudes[256];
             float depths[256];
@@ -877,7 +941,7 @@ void cSC4WinMiniMap::UpdateTerrainAndZoneMap() {   // 0x1005c637a
         }
     }
     terrainDirty_ = false;
-    std::memset(dirtyBlocks_, 0, sizeof(dirtyBlocks_));
+    SetAllDirtyBlocks(false);
 }
 
 bool cSC4WinMiniMap::GZPaint() {   // 0x1005c6a38
@@ -952,10 +1016,16 @@ bool cSC4WinMiniMap::GZPaint() {   // 0x1005c6a38
                                            {static_cast<float>(viewW - 1), 0.0f},
                                            {static_cast<float>(viewW - 1), static_cast<float>(viewH - 1)},
                                            {0.0f, static_cast<float>(viewH - 1)}};
-            cS3DVector3 origins[4], directions[4], corners[4];
+            cS3DVector3 origins[4]{}, directions[4]{}, corners[4]{};
             for (int i = 0; i < 4; ++i) camera->GetEyeRay(screen[i], origins[i], directions[i]);
-            for (int i = 0; i < 4; ++i)
-                renderer->PickTerrainAlways(&origins[i].x, &directions[i].x, &corners[i].x, true);
+            bool pickedAll = true;
+            for (int i = 0; i < 4; ++i) {
+                if (!renderer->PickTerrainAlways(&origins[i].x, &directions[i].x, &corners[i].x, true)) {
+                    pickedAll = false;
+                    break;
+                }
+            }
+            if (!pickedAll) return true;
             const float sizeX = host->CitySizeX() - 1.0f;   // the original normalises by size - 1 (0x100a251e0)
             const float sizeZ = host->CitySizeZ() - 1.0f;
             const float last = static_cast<float>(mapSize_ - 1);

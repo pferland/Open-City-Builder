@@ -165,10 +165,17 @@ public:
 
 class cSC4Region : public cISC4Region {
 public:
-    // ((x & 0xf) << 4) | (z & 0xf), from the inlined unordered_map find at 0x1002a5936.
+    // Full-range spatial hash supporting arbitrarily large regions (> 16x16 tiles without collisions).
     struct RegionalCellHashFunction {
         std::size_t operator()(const sc4::SC4PointT<int>& cell) const noexcept {
-            return static_cast<std::size_t>(((cell.x & 0xf) << 4) | (cell.z & 0xf));
+            std::uint64_t h = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell.x)) << 32) |
+                              static_cast<std::uint64_t>(static_cast<std::uint32_t>(cell.z));
+            h ^= h >> 30;
+            h *= 0xbf58476d1ce4e5b9ULL;
+            h ^= h >> 27;
+            h *= 0x94d049bb133111ebULL;
+            h ^= h >> 31;
+            return static_cast<std::size_t>(h);
         }
     };
 

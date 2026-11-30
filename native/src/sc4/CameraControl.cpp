@@ -438,7 +438,8 @@ void cSC4CameraControl::UpdateCameraZoomAndRotationParams() {
     const float b = citySizeZ_ > 4096.0f ? citySizeZ_ : 4096.0f;
     const float diagonal = std::sqrt(b * b + a * a);
     const float sinPitch = std::sin(pitch), cosPitch = std::cos(pitch);
-    const float reach = distance_ / cosPitch;
+    const float effectiveDistance = std::max(distance_, 2.0f * std::max(a, b));
+    const float reach = effectiveDistance / cosPitch;
     pitch_ = pitch;
     near_ = float(double(reach - diagonal / cosPitch) * 0.95);
     far_ = 1.5f * reach;
@@ -447,9 +448,9 @@ void cSC4CameraControl::UpdateCameraZoomAndRotationParams() {
     camera_->SetOrtho(-halfW, halfW, -halfH, halfH, near_, far_);
     const float angle = float(rotation) * kHalfPi + (yaw + kHalfPi);
     const float s = std::sin(angle), c = std::cos(angle);
-    offset_.x = c * distance_;
+    offset_.x = c * effectiveDistance;
     offset_.y = reach * sinPitch;
-    offset_.z = distance_ * s;
+    offset_.z = effectiveDistance * s;
 }
 
 void cSC4CameraControl::UpdateCameraPositionParams() {

@@ -168,12 +168,11 @@ private:
     bool defaultTransition_ = true;        // +0xe5
 };
 
-// The original object is 0xe8 bytes; the port's is 16 more: the prop base carries the original's cIGZMessageTarget2 and
-// cISC4PropOccupant views as C++ bases after the occupant: two vptrs ahead of the prop's members. The member offsets above
-// are the original's. The sizes hold with libc++ (the game's library; its std::string is 24 bytes, libstdc++'s 32).
+// The original object is 0xe8 bytes; the port's adds 16 bytes for the prop's two interface vptrs plus 8 bytes for
+// cSC4Occupant::bbox16_[4] (16-bit world-cell bounds for >256 cities). The sizes hold with libc++ (std::string is 24 bytes).
 #if defined(_LIBCPP_VERSION)
-static_assert(sizeof(cSC4PropOccupantVisualEffect) == 0xe8 + 16,
-              "cSC4PropOccupantVisualEffect layout: the 0xe8-byte original object + the prop's two interface vptrs");
+static_assert(sizeof(cSC4PropOccupantVisualEffect) == 0xe8 + 16 + sizeof(std::uint16_t[4]),
+              "cSC4PropOccupantVisualEffect layout: original 0xe8 + prop's two interface vptrs + occupant bbox16_[4]");
 #endif
 
 }  // namespace sc4

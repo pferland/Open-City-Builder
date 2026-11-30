@@ -513,6 +513,23 @@ int main() {
     c.Shutdown();
     CHECK(c.Camera() == nullptr);
     CHECK(!c.UpdateCameraPosition(0));               // no camera: nothing to update
+    // ---- large city camera depth bounds (1024x1024 = 16384m) -------------------------------------------------------
+    {
+        cSC4CameraControl big;
+        auto* cam = new s3d::cS3DCamera();
+        cam->AddRef();
+        cam->Init();
+        big.Init(cS3DVector3{8192.0f, 0.0f, 8192.0f}, cam);
+        cam->Release();
+        big.SetViewportSize(1024, 768);
+        big.SetCitySize(16384.0f, 16384.0f);
+        float nearDist = 0.0f, farDist = 0.0f;
+        big.GetDistancesToClipPlanes(nearDist, farDist);
+        CHECK(nearDist < farDist);
+        CHECK(farDist > 20000.0f);
+        big.Shutdown();
+    }
+
     SetCameraControlHost(nullptr);
 
     if (failures == 0) std::printf("sc4_cameracontrol OK\n");

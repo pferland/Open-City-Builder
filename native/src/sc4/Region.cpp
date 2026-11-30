@@ -301,8 +301,10 @@ void cSC4Region::GetCityLocations(std::vector<cLocation>& out) {
 // config bitmap and city files
 //---------------------------------------------------------------------------------------------------------------------
 
-// @ 0x1002a5630: reads the city locations out of config.bmp. Each city is a square of one pure
-// colour followed by 0xff in all three channels: 1 -> 1x1, 2 -> 2x2, 4 -> 4x4. Quirk: the bitmap
+// @ 0x1002a5630: reads the city locations out of config.bmp. Vanilla tiles use pure channels:
+// red -> 1x1 (64 cells), green -> 2x2 (128 cells), blue -> 4x4 (256 cells). Extended OCB tiles
+// use solid yellow (r+g) -> 8x8 (512 cells) and solid cyan (g+b) -> 16x16 (1024 cells), requiring the
+// full square to match so stray mixed pixels in vanilla bitmaps are ignored. Quirk: the bitmap
 // area's left/top offsets are ignored.
 void cSC4Region::ParseCityLocations(cIGZBuffer* buffer) {
     locations_.clear();
@@ -311,6 +313,18 @@ void cSC4Region::ParseCityLocations(cIGZBuffer* buffer) {
     const int width = area->right - area->left;
     const int height = area->bottom - area->top;
     if (width <= 0 || height <= 0) return;
+
+    auto decodeColor = [](std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint32_t& edgeCells, std::int32_t& sizeLog2) {
+        const std::uint32_t mask = (r == 0xff ? 1u : 0u) | (g == 0xff ? 2u : 0u) | (b == 0xff ? 4u : 0u);
+        switch (mask) {
+            case 1u: edgeCells = 1; sizeLog2 = 0; return true;   // Red: 1x1 (64x64)
+            case 2u: edgeCells = 2; sizeLog2 = 1; return true;   // Green: 2x2 (128x128)
+            case 4u: edgeCells = 4; sizeLog2 = 2; return true;   // Blue: 4x4 (256x256)
+            case 3u: edgeCells = 8; sizeLog2 = 3; return true;   // Yellow (R+G): 8x8 (512x512)
+            case 6u: edgeCells = 16; sizeLog2 = 4; return true;  // Cyan (G+B): 16x16 (1024x1024)
+            default: return false;
+        }
+    };
 
     std::vector<bool> occupied(static_cast<std::size_t>(height) * static_cast<std::size_t>(width), false);
     for (int row = 0; row < height; ++row) {
@@ -321,10 +335,30 @@ void cSC4Region::ParseCityLocations(cIGZBuffer* buffer) {
             const std::uint32_t native = buffer->GetPixel(static_cast<std::uint32_t>(col), static_cast<std::uint32_t>(row));
             std::uint8_t r = 0, g = 0, b = 0;
             buffer->ConvertNativeValueToRGB(native, r, g, b);
-            const std::uint32_t size = (r == 0xff ? 1u : 0u) | (g == 0xff ? 2u : 0u) | (b == 0xff ? 4u : 0u);
-            if (size == 0 || (size & (size - 1)) != 0) continue;
+            std::uint32_t size = 0;
+            std::int32_t sizeLog2 = 0;
+            if (!decodeColor(r, g, b, size, sizeLog2)) continue;
             if (col + static_cast<int>(size) > width) continue;
             if (row + static_cast<int>(size) > height) continue;
+            if (size >= 8) {
+                bool validBlock = true;
+                const std::uint32_t expectedMask = (r == 0xff ? 1u : 0u) | (g == 0xff ? 2u : 0u) | (b == 0xff ? 4u : 0u);
+                for (std::uint32_t i = 0; i < size && validBlock; ++i) {
+                    for (std::uint32_t j = 0; j < size; ++j) {
+                        const std::size_t cellIdx = static_cast<std::size_t>(row + static_cast<int>(i)) * static_cast<std::size_t>(width) +
+                                                    static_cast<std::size_t>(col + static_cast<int>(j));
+                        if (occupied[cellIdx]) { validBlock = false; break; }
+                        std::uint8_t pr = 0, pg = 0, pb = 0;
+                        buffer->ConvertNativeValueToRGB(
+                            buffer->GetPixel(static_cast<std::uint32_t>(col + static_cast<int>(j)),
+                                             static_cast<std::uint32_t>(row + static_cast<int>(i))),
+                            pr, pg, pb);
+                        const std::uint32_t cellMask = (pr == 0xff ? 1u : 0u) | (pg == 0xff ? 2u : 0u) | (pb == 0xff ? 4u : 0u);
+                        if (cellMask != expectedMask) { validBlock = false; break; }
+                    }
+                }
+                if (!validBlock) continue;
+            }
             for (std::uint32_t i = 0; i < size; ++i)
                 for (std::uint32_t j = 0; j < size; ++j)
                     occupied[static_cast<std::size_t>(row + static_cast<int>(i)) * static_cast<std::size_t>(width) +
@@ -332,7 +366,7 @@ void cSC4Region::ParseCityLocations(cIGZBuffer* buffer) {
             cLocation location;
             location.x = col;
             location.z = row;
-            location.size = static_cast<std::int32_t>(size >> 1);
+            location.size = sizeLog2;
             locations_.push_back(location);
         }
     }

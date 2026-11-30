@@ -629,6 +629,28 @@ int main() {
         CHECK(!f.window->NeedsUpdate());
     }
     {
+        // Zoom shifts 3 (8x8 -> Downsample64) and 4 (16x16 -> Downsample256) for 512x512 and 1024x1024 cities.
+        Fixture f512(64, 512, 512);
+        CHECK(f512.Init());
+        CHECK(f512.window->ZoomShift() == 3);
+        f512.window->SetFlags(0xffffffff, 0);
+        f512.Build();
+        CHECK(!f512.window->TerrainDirty() && !f512.window->NeedsUpdate());
+        CHECK(MapPixel(*f512.window, 30, 30) == kDefaultBlockPixel);
+
+        Fixture f1024(64, 1024, 1024);
+        CHECK(f1024.Init());
+        CHECK(f1024.window->ZoomShift() == 4);
+        f1024.window->SetFlags(0xffffffff, 0);
+        f1024.Build();
+        CHECK(!f1024.window->TerrainDirty() && !f1024.window->NeedsUpdate());
+        CHECK(MapPixel(*f1024.window, 56, 56) == kDefaultBlockPixel);
+        f1024.window->InvalidateTZMapRect(cRZRect{900, 900, 905, 905});
+        CHECK(f1024.window->TerrainDirty() && f1024.window->NeedsUpdate());
+        f1024.Build();
+        CHECK(!f1024.window->TerrainDirty() && !f1024.window->NeedsUpdate());
+    }
+    {
         // Water: depth 5 picks water ramp entry 5; its alpha 0x80 blends over the shaded grey.
         Fixture f(16, 16, 16);
         f.host.waterRamp.data.assign(256, kWater);

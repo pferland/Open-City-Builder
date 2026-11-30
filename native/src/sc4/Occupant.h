@@ -7,6 +7,7 @@
 // (low byte = flag 2 count, high byte = flag 1 count), +0x52 state (bit0 initialized, bit1 loaded
 // from a save, high nibble highlight), +0x53 flags (bit 2 visible; saved & 0xdd), +0x58 3D placeable.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <set>
@@ -101,6 +102,21 @@ public:
     virtual bool GetOccupantGroups(std::set<std::uint32_t>& groups) const = 0;                 // [24]
     virtual bool GetOccupantManagerBBox(std::uint8_t* cells) const = 0;                        // [25]
     virtual void SetOccupantManagerBBox(const std::uint8_t* cells) = 0;                        // [26]
+    virtual bool GetOccupantManagerBBox16(std::uint16_t* cells) const {
+        std::uint8_t c[4]{};
+        if (!GetOccupantManagerBBox(c)) return false;
+        for (int i = 0; i < 4; ++i) cells[i] = c[i];
+        return true;
+    }
+    virtual void SetOccupantManagerBBox16(const std::uint16_t* cells) {
+        std::uint8_t c[4]{
+            static_cast<std::uint8_t>(std::min<std::uint16_t>(cells[0], 0xffu)),
+            static_cast<std::uint8_t>(std::min<std::uint16_t>(cells[1], 0xffu)),
+            static_cast<std::uint8_t>(std::min<std::uint16_t>(cells[2], 0xffu)),
+            static_cast<std::uint8_t>(std::min<std::uint16_t>(cells[3], 0xffu)),
+        };
+        SetOccupantManagerBBox(c);
+    }
     virtual bool GetLotTag(std::uint32_t& tag) const = 0;                                      // [27]
     virtual void SetLotTag(std::uint32_t tag) = 0;                                             // [28]
     virtual void SetFlag(std::uint32_t flag) = 0;                                              // [29]
@@ -144,6 +160,8 @@ public:
     bool GetOccupantGroups(std::set<std::uint32_t>& groups) const override;
     bool GetOccupantManagerBBox(std::uint8_t* cells) const override;
     void SetOccupantManagerBBox(const std::uint8_t* cells) override;
+    bool GetOccupantManagerBBox16(std::uint16_t* cells) const override;
+    void SetOccupantManagerBBox16(const std::uint16_t* cells) override;
     bool GetLotTag(std::uint32_t&) const override { return false; }
     void SetLotTag(std::uint32_t) override {}
     void SetFlag(std::uint32_t flag) override;
@@ -163,6 +181,7 @@ public:
 protected:
     std::uint32_t type_ = kOccupantDefaultType;                 // +0x48
     std::uint8_t bbox_[4] = {0xff, 0, 0, 0};                    // +0x4c
+    std::uint16_t bbox16_[4] = {0xffffu, 0, 0, 0};              // widened world-cell bbox (0xffff = not set)
     std::uint16_t removal_ = 0;                    // +0x50 (see layout above)
     std::uint8_t state_ = 0;                                    // +0x52
     std::uint8_t flags_ = kOccupantFlagVisible;                                    // +0x53
